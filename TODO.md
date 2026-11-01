@@ -73,7 +73,7 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [x] `volume.rs` subvolume API: `create_root`, `create`, `lookup`, `readdir`, `getattr`, `unlink`, `rmdir`, `sync`, `commit`. Covers duplicate, type, and name errors; empty-directory rule; inode numbers persisting across remount; large directories (200 entries) across splits
 - [x] `extent.rs` file-to-block mapping: per-subvolume extent tree keyed `(inode, block)`; `Volume::write` (copy-on-write, read-modify-write for partial blocks) and `Volume::read` (holes read as zeros, stops at EOF); unlink frees data blocks. Tests cover block-boundary I/O, partial overwrite, sparse reads, data surviving sync and remount without being overwritten, and no leaks across rewrite cycles
 - [ ] Extent coalescing (one block per extent now), truncate, and data checksums (checksum tree, Phase 3)
-- [ ] xattrs and timestamp policy beyond caller-supplied `now` (hard links, symlinks, and rename are done, see Phase 2)
+- [ ] Timestamp policy beyond caller-supplied `now` (hard links, symlinks, rename, and xattrs are done, see Phase 2)
 - [~] `mkfs`: format device/image, create empty trees, root directory — `mkfs.rs` `format()` creates the superblock and empty intent log; the root directory is created by `Volume::create_root` (not by `format`); `tpt-filesystem-mkfs` binary (`crates/tpt-filesystem-mkfs`) formats an image with a root directory; refuses to overwrite without `--force`; sizes take K/M/G suffixes. Its randomness is the process hash seed, not an OS CSPRNG (see the `random_array` doc comment)
 - [~] Block-size configurability (512 B – 64 KiB) tested — tested at 512, 1024, and 4096; 64 KiB not yet
 - [x] Tests: `tests/loopback.rs` (file-backed images) — remount at block sizes 1 KiB, 4 KiB and 64 KiB; mixed sync and commit; stable reopen; a full device reports `NoSpace`
@@ -87,7 +87,7 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 ## Phase 2 – POSIX & FUSE (`tpt-filesystem-posix`, `tpt-filesystem-fuse`)
 - [~] `permissions.rs` UID/GID/mode checks — done: owner, group and other bits on every operation; chmod by owner; chown by root; uid 0 bypass (SPEC B22). **Not done:** supplementary groups; ACLs
 - [ ] `acl.rs` POSIX ACLs
-- [ ] `xattr.rs` extended attributes (xattr tree)
+- [x] `xattr.rs` extended attributes — per-subvolume xattr tree keyed `(inode, name hash)`; `Volume::setxattr`, `getxattr`, `listxattr`, `removexattr`; owner-or-root to write, read bit to read; freed with the inode on unlink, rename replacement, and rmdir (SPEC B24). 7 tests in `tests/xattr.rs`, including a no-leak check and remount. **Limit:** a value must fit in one leaf (about 300 bytes at 1 KiB blocks); no overflow pages yet
 - [x] `symlink.rs` and `hardlink.rs` — `Volume::symlink`, `readlink`, `link`; hard-link data freed only with the last name; directories refused for hard links; symlink targets stored inline (limit about 190 bytes at 1 KiB blocks)
 - [ ] `special.rs` (devices, FIFOs, sockets)
 - [x] Rename — `Volume::rename` follows POSIX: same-name and same-inode no-ops, replacement with type rules and link/data release, a directory cannot move into its own subtree, nlink moves between parents, permission checks on both directories, and every check runs before any change (SPEC B23). 11 tests in `tests/rename.rs`, including replacement with no leaked blocks and remount

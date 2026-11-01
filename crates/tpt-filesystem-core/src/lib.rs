@@ -31,6 +31,7 @@ pub mod scrub;
 pub mod store;
 pub mod superblock;
 pub mod volume;
+pub mod xattr;
 
 pub use error::{Error, Result};
 pub use layout::{FORMAT_VERSION, SUPERBLOCK_MAGIC};

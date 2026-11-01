@@ -16,6 +16,7 @@ use crate::extent::{self, Extent};
 use crate::inode::{self, FileType, HEADER_LEN, Inode, ROOT_INODE, S_IFDIR, S_IFLNK, S_IFMT};
 use crate::permissions::{self, Credentials};
 use crate::store::BlockStore;
+use crate::xattr;
 
 /// Subvolume used by the single-subvolume API.
 pub const DEFAULT_SUBVOLUME: u64 = 1;
@@ -160,8 +161,7 @@ impl<D: BlockDevice> Volume<D> {
         target.nlink -= 1;
         target.ctime = now;
         if target.nlink == 0 {
-            extent::free_file(&mut self.store, self.subvolume, entry.inode)?;
-            inode::delete(&mut self.store, self.subvolume, entry.inode)?;
+            self.release_inode(entry.inode)?;
         } else {
             inode::put(&mut self.store, self.subvolume, &target)?;
         }
@@ -183,7 +183,7 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::DirectoryNotEmpty);
         }
         directory::remove(&mut self.store, self.subvolume, parent, name)?;
-        inode::delete(&mut self.store, self.subvolume, entry.inode)?;
+        self.release_inode(entry.inode)?;
 
         dir.nlink -= 1;
         dir.mtime = now;
@@ -350,6 +350,44 @@ impl<D: BlockDevice> Volume<D> {
         inode::put(&mut self.store, self.subvolume, &dir)
     }
 
+    /// Sets extended attribute `name` on `ino` to `value`. Only the owner or root may do this.
+    ///
+    /// See [`crate::xattr`] for the size limit.
+    pub fn setxattr(&mut self, ino: u64, name: &str, value: &[u8], now: u64) -> Result<()> {
+        let mut node = self.existing(ino)?;
+        self.check_owner(&node)?;
+        xattr::set(&mut self.store, self.subvolume, ino, name, value)?;
+        node.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &node)
+    }
+
+    /// Returns extended attribute `name` of `ino`. Returns [`Error::NotFound`] if it is not
+    /// set.
+    pub fn getxattr(&mut self, ino: u64, name: &str) -> Result<Vec<u8>> {
+        let node = self.existing(ino)?;
+        self.check(&node, permissions::READ)?;
+        xattr::get(&mut self.store, self.subvolume, ino, name)?.ok_or(Error::NotFound)
+    }
+
+    /// Lists the extended attribute names of `ino`, sorted.
+    pub fn listxattr(&mut self, ino: u64) -> Result<Vec<String>> {
+        let node = self.existing(ino)?;
+        self.check(&node, permissions::READ)?;
+        xattr::list(&mut self.store, self.subvolume, ino)
+    }
+
+    /// Removes extended attribute `name` from `ino`. Returns [`Error::NotFound`] if it is
+    /// not set. Only the owner or root may do this.
+    pub fn removexattr(&mut self, ino: u64, name: &str, now: u64) -> Result<()> {
+        let mut node = self.existing(ino)?;
+        self.check_owner(&node)?;
+        if !xattr::remove(&mut self.store, self.subvolume, ino, name)? {
+            return Err(Error::NotFound);
+        }
+        node.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &node)
+    }
+
     /// Renames `src_name` in `src_dir` to `dst_name` in `dst_dir`.
     ///
     /// Follows POSIX rules:
@@ -421,7 +459,7 @@ impl<D: BlockDevice> Volume<D> {
         if let Some((target, mut node)) = replaced {
             directory::remove(&mut self.store, self.subvolume, dst_dir, dst_name)?;
             if node.is_dir() {
-                inode::delete(&mut self.store, self.subvolume, target.inode)?;
+                self.release_inode(target.inode)?;
                 let parent = if same_dir {
                     &mut src_parent
                 } else {
@@ -432,8 +470,7 @@ impl<D: BlockDevice> Volume<D> {
                 node.nlink -= 1;
                 node.ctime = now;
                 if node.nlink == 0 {
-                    extent::free_file(&mut self.store, self.subvolume, target.inode)?;
-                    inode::delete(&mut self.store, self.subvolume, target.inode)?;
+                    self.release_inode(target.inode)?;
                 } else {
                     inode::put(&mut self.store, self.subvolume, &node)?;
                 }
@@ -533,6 +570,22 @@ impl<D: BlockDevice> Volume<D> {
             }
         }
         Ok(false)
+    }
+
+    /// Frees everything an inode owns (data blocks, extended attributes) and removes it.
+    fn release_inode(&mut self, ino: u64) -> Result<()> {
+        extent::free_file(&mut self.store, self.subvolume, ino)?;
+        xattr::remove_all(&mut self.store, self.subvolume, ino)?;
+        inode::delete(&mut self.store, self.subvolume, ino)
+    }
+
+    /// Only the owner or root may change an inode's metadata.
+    fn check_owner(&self, node: &Inode) -> Result<()> {
+        if self.cred.uid == 0 || self.cred.uid == node.uid {
+            Ok(())
+        } else {
+            Err(Error::PermissionDenied)
+        }
     }
 
     fn existing(&mut self, ino: u64) -> Result<Inode> {
