@@ -62,7 +62,7 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [x] `block.rs` `BlockDevice` trait; file-backed (`FileDevice`) and in-memory (`MemDevice`) implementations
 - [x] `checksum.rs` CRC-32C (default) and SHA-256 (optional, `sha256` feature, on by default) — check values and the FIPS "abc" and empty vectors tested; `mkfs --checksum sha256`; `sha2` audited (DEPENDENCIES.md, SPEC Appendix B21)
 - [x] `superblock.rs` parse/validate, redundant A/B copies, newest-valid selection (torn-copy fallback tested)
-- [~] `btree.rs` generic B-Tree (search, insert, delete, split) — done: get, insert with byte-balanced split, delete with root collapse, range, block walk. **Merge/rebalance on delete not done**: underfull nodes persist until empty; depth stays uniform
+- [~] `btree.rs` generic B-Tree (search, insert, delete, split) — done: get, insert with byte-balanced split, delete with root collapse, range, block walk, and merge: on delete, an underfull node (at most half full) merges with an adjacent sibling when the two fit in one node (test: 400 keys, 90% deleted, node count falls to a third). **Not done:** redistribution between siblings that do not fit together; depth stays uniform
 - [~] `cow.rs` CoW node updates propagating to root; no in-place overwrite — implemented inside `btree.rs` (path copy) and `store.rs` (deferred frees); no separate `cow.rs` module
 - [~] `allocator.rs` extent-based free space manager and free-space tree — in-memory extent allocator with first fit and merge, double-free detection; free-space **tree is not persisted**, it is rebuilt at mount by walking reachable blocks
 - [x] Root tree (tree of trees) implementation — `store.rs` `get_tree` / `put_tree` over keys `(tree_id, subvolume)`
@@ -76,7 +76,7 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [ ] Extent coalescing (one block per extent now)
 - [ ] Timestamp policy beyond caller-supplied `now` (hard links, symlinks, rename, and xattrs are done, see Phase 2)
 - [~] `mkfs`: format device/image, create empty trees, root directory — `mkfs.rs` `format()` creates the superblock and empty intent log; the root directory is created by `Volume::create_root` (not by `format`); `tpt-filesystem-mkfs` binary (`crates/tpt-filesystem-mkfs`) formats an image with a root directory; refuses to overwrite without `--force`; sizes take K/M/G suffixes. Its randomness is the process hash seed, not an OS CSPRNG (see the `random_array` doc comment)
-- [~] Block-size configurability (512 B – 64 KiB) tested — tested at 512, 1024, and 4096; 64 KiB not yet
+- [x] Block-size configurability (512 B – 64 KiB) tested — 512 in store tests, 1 KiB to 64 KiB remount in `tests/loopback.rs`
 - [x] Tests: `tests/loopback.rs` (file-backed images) — remount at block sizes 1 KiB, 4 KiB and 64 KiB; mixed sync and commit; stable reopen; a full device reports `NoSpace`
 - [x] Tests: `tests/crash_recovery.rs` — a device that drops every write after a chosen count is swept across every write point of a six-step workload. Each crash point must mount and match a durable state (the last completed point, or the one in progress). **Limit:** whole-write loss only; torn writes inside one block are not modelled
 - [x] Tests: `tests/corruption.rs` — one damaged superblock copy is tolerated; both copies damaged is `NoValidSuperblock`; a damaged root-tree node fails mount; truncated devices fail; every sampled single-byte flip mounts or errors without panicking.
@@ -88,7 +88,7 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 
 ## Phase 2 – POSIX & FUSE (`tpt-filesystem-posix`, `tpt-filesystem-fuse`)
 - [x] `permissions.rs` UID/GID/mode checks — owner, group and other bits on every operation; chmod by owner; chown by root; uid 0 bypass (SPEC B22); supplementary groups, up to 16 (SPEC B25)
-- [x] `acl.rs` POSIX access ACLs — stored as `system.posix_acl_access`; named users and groups limited by the mask; chmod keeps the mask in step; validation; freed with the file (SPEC B26). 8 tests in `tests/acl.rs`. Default ACLs are done too (SPEC B27): `set_default_acl`, `get_default_acl`, `clear_default_acl`; new children inherit it, and subdirectories inherit it as their default. 5 tests in `tests/default_acl.rs`. **Not done:** umask handling, and a mode-bit-only inheritance policy beyond copying the default
+- [x] `acl.rs` POSIX access ACLs — stored as `system.posix_acl_access`; named users and groups limited by the mask; chmod keeps the mask in step; validation; freed with the file (SPEC B26). 8 tests in `tests/acl.rs`. Default ACLs are done too (SPEC B27): `set_default_acl`, `get_default_acl`, `clear_default_acl`; new children inherit it, and subdirectories inherit it as their default. 5 tests in `tests/default_acl.rs`. umask is applied by the FUSE layer on create, mkdir and mknod (as the kernel passes it). **Not done:** a umask policy inside the core, and a mode-bit-only inheritance policy beyond copying the default
 - [x] `xattr.rs` extended attributes — per-subvolume xattr tree keyed `(inode, name hash)`; `Volume::setxattr`, `getxattr`, `listxattr`, `removexattr`; owner-or-root to write, read bit to read; freed with the inode on unlink, rename replacement, and rmdir (SPEC B24). 7 tests in `tests/xattr.rs`, including a no-leak check and remount. **Limit:** a value must fit in one leaf (about 300 bytes at 1 KiB blocks); no overflow pages yet
 - [x] `symlink.rs` and `hardlink.rs` — `Volume::symlink`, `readlink`, `link`; hard-link data freed only with the last name; directories refused for hard links; symlink targets stored inline (limit about 190 bytes at 1 KiB blocks)
 - [x] `special.rs` (devices, FIFOs, sockets) — `Volume::mknod` for character and block devices, FIFOs and sockets; device numbers kept inline; device nodes need root; reading or writing a special file is refused (SPEC B28). 6 tests in `tests/special.rs`, plus the `FileType` mapping unit test. **Not done:** device I/O itself (it belongs to the FUSE layer or a kernel module)
@@ -96,8 +96,9 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [ ] Nanosecond timestamps (atime/mtime/ctime/btime)
 - [ ] File attributes (immutable, append-only, no-dump)
 - [ ] Sparse files; inline data for small files
-- [ ] Hash-based directory indexing
-- [~] FUSE driver (`crates/tpt-filesystem-fuse`, uncommitted) — speaks the kernel FUSE protocol (ABI 7.31) directly, with no third-party crates (SPEC B29). Done: the protocol codec (`protocol`), a dispatcher over `Volume` (`server`) covering lookup, getattr, setattr (chmod, chown), readlink, symlink, mknod, mkdir, create, unlink, rmdir, rename, link, open, read, write, flush, release, fsync, opendir, readdir, releasedir, statfs, xattrs, access, init, destroy. Verified: 22 tests on Windows (protocol offsets, round trips through an in-memory volume, errors, permissions); type-checks and clippy-clean for `aarch64-unknown-linux-gnu`. **Not verified:** the mount itself (`mount.rs`) has not run against a Linux kernel; it needs a Linux host, root, and `/dev/fuse`. **Gaps:** setattr timestamps are not stored; `..` lists the directory itself; `access` leaves checks to each operation; writes capped at 128 KiB; no `fusermount` helper, so mounting needs root.
+- [x] Hash-based directory indexing — directories are a SipHash-keyed B-tree with collision buckets (SPEC B2, B3); no htree
+- [~] FUSE driver (`crates/tpt-filesystem-fuse`, uncommitted) — speaks the kernel FUSE protocol (ABI 7.31) directly, with no third-party crates (SPEC B29). Done: the protocol codec (`protocol`), a dispatcher over `Volume` (`server`) covering lookup, getattr, setattr (chmod, chown), readlink, symlink, mknod, mkdir, create, unlink, rmdir, rename, link, open, read, write, flush, release, fsync, opendir, readdir, releasedir, statfs, xattrs, access, init, destroy. Verified: 22 tests on Windows (protocol offsets, round trips through an in-memory volume, errors, permissions); type-checks and clippy-clean for `aarch64-unknown-linux-gnu`. **Not verified:** the mount itself (`mount.rs`) has not run against a Linux kernel; it needs a Linux host, root, and `/dev/fuse`. **Gaps:** `..` lists the directory itself (directories store no parent pointer, a format decision); `access` leaves checks to each operation; writes capped at 128 KiB; no `fusermount` helper, so mounting needs root.
+- [x] setattr stores access and modification times (`utimensat`, `Volume::set_times`, owner or root only; FUSE tests cover explicit times and nanoseconds)
 - [ ] Mount options, unmount handling, `fsync` → intent log
 - [ ] POSIX conformance suite (pjdfstest / fstest) on Linux
 - [ ] Real-workload testing (build a kernel, git, database, VM images)
@@ -108,29 +109,29 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [ ] Proofs: `proofs/transaction.rs` (isolation) *(blocked: needs tpt-proof)*
 
 ## Phase 3 – Data integrity (`tpt-filesystem-scrub`, `tpt-filesystem-fsck`)
-- [x] Per-block data checksums via checksum tree — CRC32C per physical block, recorded on every data write, verified on every read, removed when the block is freed (SPEC Appendix B19). Crash sweep and corruption tests cover it: a flipped data byte now fails the read with `ChecksumMismatch`. SHA-256 values are also supported (SPEC Appendix B21). **Not done:** verification at mount; `Volume::read` surfaces the error but does not repair
+- [x] Per-block data checksums via checksum tree — CRC32C per physical block, recorded on every data write, verified on every read, removed when the block is freed (SPEC Appendix B19). Crash sweep and corruption tests cover it: a flipped data byte now fails the read with `ChecksumMismatch`. SHA-256 values are also supported (SPEC Appendix B21). `Volume::open_verified` mounts the default subvolume and scrubs every checksum before returning, with the report (tests in `tests/subvolume_admin.rs`). **Not done:** the mount command does not yet call it; `Volume::read` surfaces the error but does not repair
 - [~] Read-only snapshots — done as copies (SPEC B30): `Volume::snapshot(name)` copies the subvolume's inode, directory, xattr, and extent trees and every data block; `Volume::open_subvolume` mounts one read-only, and the store refuses writes (`ReadOnly`). `Volume::subvolumes` lists them. 6 tests in `tests/snapshot.rs`. **Not done:** instant, shared snapshots, which need reference counts (SPEC B31)
-- [ ] Read-write snapshots
-- [ ] Block reference counting and snapshot deletion
-- [ ] Snapshot space accounting + `snapshot list` (listing exists; per-snapshot space usage does not)
-- [~] `subvolume.rs` — records, list, open by id, and create-by-snapshot are done (SPEC B30). **Not done:** subvolume delete, a separate mount per subvolume in the FUSE driver, and the `tpt-fs` management CLI
+- [x] Read-write snapshots — `Volume::copy_subvolume(name, false)` makes a writable copy (a copy, not shared, like B30); `open_subvolume` mounts it writable. Tests in `tests/subvolume_admin.rs`
+- [~] Block reference counting and snapshot deletion — the counts exist as a verified walk (`refcount::count_references`, `Volume::reference_counts`, SPEC B33). The invariant holds today (every live block referenced once) and is tested. Blocks are released at each checkpoint by diffing reachable sets (SPEC B34), so replaced nodes and same-transaction churn no longer leak; tested in `store.rs` and `tests/refcount.rs`. **Not done:** live maintenance of counts, which shared snapshots need (SPEC B31); snapshot deletion (copies can be unlinked, but there is no delete-subvolume yet)
+- [~] Snapshot space accounting + `snapshot list` — `Volume::subvolume_usage(id)` counts a subvolume's tree nodes and data blocks (blocks are not shared, so they add up). **Not done:** a `snapshot list` command and shared-space accounting, which needs B31
+- [~] `subvolume.rs` — records, list, open by id, create-by-snapshot, writable copies, and delete are done (SPEC B30). Delete removes the record and trees, frees their checksums, and lets the next commit release the blocks (`Volume::delete_subvolume`, tests in `tests/subvolume_admin.rs`). **Not done:** a separate mount per subvolume in the FUSE driver, and the `tpt-fs` management CLI
 - [~] `tpt-filesystem-scrub` tool — done: `scrub::scrub` walks every reachable tree node and reads every mapped data block through its checksum, collecting all failures; `Volume::scrub` exposes it; the `crates/tpt-filesystem-scrub` command exits 0/2/1 and prints each damaged block. Tests: clean image, damaged data reported with the scrub continuing, CLI exit codes. **Not done:** the background daemon and I/O priority; scrub status is not yet written to the superblock; metadata corruption that appears after mount is not tested (the test device cannot change under a mounted volume)
-- [ ] Self-healing from mirrors/snapshots; repair logging
-- [ ] `tpt-filesystem-fsck`: `checker.rs` (superblocks, B-Trees, extents, inodes, checksums)
+- [~] Self-healing from snapshots — done for data (SPEC B32): `Volume::repair_from_snapshots` rewrites a damaged block from the first snapshot copy that verifies, and reports blocks with no good copy. 4 tests in `tests/repair.rs`, including damage in both copies. **Not done:** mirror redundancy (no multi-device support yet), metadata repair, repair logging to the superblock or a log file, and repair from the scrub command
+- [~] `tpt-filesystem-fsck`: checker done as `fsck.rs` in core (`Volume::fsck`) and the `crates/tpt-filesystem-fsck` command (exit 0/2/1). Checks: root present, inodes decode, every entry names an inode, orphans, link counts (directories 2 + subdirectories), block counts, extent blocks in use and mapped once, checksums present and not stale, every block referenced once, and block accounting. 7 library tests in `tests/fsck.rs` (damage made through the store) and 3 CLI tests. **Not done:** superblock A/B status and the intent log in the checker
 - [ ] fsck `repair.rs` (rebuild trees, `/lost+found`, clear extents, fix link counts, rebuild free-space tree)
-- [ ] fsck read-only default; explicit repair flag; repair log
-- [ ] Intent log corruption handling (truncate / clear)
+- [~] fsck read-only default — the checker never writes, but `open` replays a pending intent log, which does write (same as scrub). **Not done:** the explicit repair flag and repair log
+- [x] Intent log corruption handling — a damaged log header is discarded at mount, a damaged commit record discards its transaction, and no damaged log fails the mount (tests in `store.rs` and `tests/corruption.rs`)
 
 ## Phase 4 – Performance (`tpt-filesystem-bench`)
 - [ ] `compression.rs` LZ4 and Zstd; per-file / per-subvolume / per-block
-- [ ] `cache.rs` B-Tree node cache (LRU, 256 MiB default)
+- [~] `cache.rs` block cache with LRU eviction — done: caches node and data blocks by number, 4096 blocks by default (`BlockStore::set_cache_capacity`, `cache_stats`); every store write drops the cached copy first (test: repeated reads hit, a rewrite is seen). **Not done:** a byte-sized default (256 MiB in the spec), and the cache is not yet tuned or measured against a workload
 - [ ] Extent cache (per-inode, 64 entries default)
 - [ ] Page cache coherency and invalidation on commit
 - [ ] Read-ahead and B-Tree sibling prefetch
 - [ ] Delayed allocation
 - [ ] Write coalescing
 - [ ] Flash/NVMe tuning: erase-block alignment, TRIM, write-amplification measurement
-- [ ] `tpt-filesystem-bench` suite; baselines vs ext4/Btrfs/ZFS
+- [~] `tpt-filesystem-bench` suite — `crates/tpt-filesystem-bench` times sequential write and read, small-file create and read on a scratch image (smoke test in quick mode). **Not done:** baselines against ext4, Btrfs and ZFS (they need those systems on the same host)
 - [ ] Performance regression tracking in CI
 
 ## Phase 5 – Advanced features (`tpt-filesystem-manage`)
@@ -155,10 +156,10 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [ ] Stress testing (xfstests)
 
 ## Phase 7 – Production hardening
-- [ ] Fuzzing (on-disk parsers, B-Tree, intent log)
+- [~] Fuzzing (on-disk parsers, B-Tree, intent log) — a seeded randomized model test (`tests/model.rs`) runs 12 seeds of 800 operations against a model, checking contents, the consistency checker, and remounts after every checkpoint. **Not done:** coverage-guided fuzzing (cargo-fuzz) of the parsers
 - [ ] Fault injection (I/O errors, torn writes, power loss)
 - [ ] Long-running stability tests
-- [ ] Documentation: user guide, admin guide, man pages, architecture docs
+- [~] Documentation: user guide done (`docs/USER_GUIDE.md`: tools, limits, durability). **Not done:** admin guide, man pages, architecture docs
 - [ ] Clear error messages and helpful CLI output
 - [ ] Bug bounty program
 - [ ] Community beta testing

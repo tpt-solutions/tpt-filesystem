@@ -26,6 +26,24 @@ pub const DEFAULT_SUBVOLUME: u64 = 1;
 /// Mode permission bits are masked to this range.
 const PERMISSION_MASK: u32 = 0o7777;
 
+/// Outcome of [`Volume::repair_from_snapshots`]. Each entry is `(inode, logical block)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepairReport {
+    /// Blocks rewritten from a snapshot copy that verified.
+    pub repaired: Vec<(u64, u64)>,
+    /// Damaged blocks with no verifying copy in any snapshot.
+    pub unrepairable: Vec<(u64, u64)>,
+}
+
+/// Blocks held by one subvolume, as counted by [`Volume::subvolume_usage`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SubvolumeUsage {
+    /// Tree nodes in the inode, directory, xattr, and extent trees.
+    pub metadata_blocks: u64,
+    /// Data blocks mapped by the extent tree.
+    pub data_blocks: u64,
+}
+
 /// A subvolume of a mounted filesystem.
 pub struct Volume<D: BlockDevice> {
     store: BlockStore<D>,
@@ -79,6 +97,31 @@ impl<D: BlockDevice> Volume<D> {
         let mut node = self.existing(ino)?;
         node.uid = uid;
         node.gid = gid;
+        node.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &node)
+    }
+
+    /// Sets the access and modification times of `ino`. `None` leaves a time unchanged.
+    ///
+    /// Only the owner or root may do this. POSIX also lets a writer set the times to the
+    /// current time; this implementation refuses that, so it is stricter than POSIX.
+    pub fn set_times(
+        &mut self,
+        ino: u64,
+        atime: Option<u64>,
+        mtime: Option<u64>,
+        now: u64,
+    ) -> Result<()> {
+        let mut node = self.existing(ino)?;
+        if self.cred.uid != 0 && self.cred.uid != node.uid {
+            return Err(Error::PermissionDenied);
+        }
+        if let Some(atime) = atime {
+            node.atime = atime;
+        }
+        if let Some(mtime) = mtime {
+            node.mtime = mtime;
+        }
         node.ctime = now;
         inode::put(&mut self.store, self.subvolume, &node)
     }
@@ -261,6 +304,63 @@ impl<D: BlockDevice> Volume<D> {
         node.ctime = now;
         inode::put(&mut self.store, self.subvolume, &node)?;
         Ok(written)
+    }
+
+    /// Repairs damaged data blocks of this subvolume from its snapshots.
+    ///
+    /// Every mapped block is read through its checksum. A block that fails is replaced by a
+    /// copy of the same file block from the first snapshot whose copy verifies. Snapshots
+    /// copy their data (SPEC B30), so a copy shares no block with the damaged one. Blocks with
+    /// no verifying copy are listed as unrepairable. Metadata is not repaired here. This
+    /// needs a writable subvolume.
+    pub fn repair_from_snapshots(&mut self) -> Result<RepairReport> {
+        let mut report = RepairReport::default();
+        let source = self.subvolume;
+        let snapshots: Vec<u64> = subvolume::list(&mut self.store)?
+            .into_iter()
+            .filter(|s| s.read_only)
+            .map(|s| s.id)
+            .collect();
+
+        let tree = self.store.get_tree(tree_id::EXTENT, source)?;
+        let items = btree::range(&mut self.store, &tree, 0, Key::MAX)?;
+        for (key, value) in items {
+            let ino = (key >> 64) as u64;
+            let index = key as u64;
+            let damaged = Extent::decode(&value)?;
+            if self.store.read_data_block(damaged.physical).is_ok() {
+                continue;
+            }
+
+            let mut good = None;
+            for &snap in &snapshots {
+                let Some(copy) = extent::lookup(&mut self.store, snap, ino, index)? else {
+                    continue;
+                };
+                if let Ok(bytes) = self.store.read_data_block(copy.physical) {
+                    good = Some(bytes);
+                    break;
+                }
+            }
+
+            match good {
+                Some(bytes) => {
+                    let physical = self.store.alloc_data_block()?;
+                    self.store.write_data_block(physical, &bytes)?;
+                    extent::set(
+                        &mut self.store,
+                        source,
+                        ino,
+                        index,
+                        Extent::single(physical),
+                    )?;
+                    self.store.free_data_block(damaged.physical)?;
+                    report.repaired.push((ino, index));
+                }
+                None => report.unrepairable.push((ino, index)),
+            }
+        }
+        Ok(report)
     }
 
     /// Sets the size of regular file `ino`. Only a writer may do this.
@@ -754,6 +854,18 @@ impl<D: BlockDevice> Volume<D> {
         self.store.commit()
     }
 
+    /// Mounts the default subvolume and verifies every data checksum before returning.
+    ///
+    /// Metadata is verified by the mount itself, since every reachable node is read to
+    /// rebuild the free-space map. This also reads every mapped data block. The returned
+    /// report lists any damage. The volume is returned even when the report is not clean,
+    /// so the caller can repair it or mount it read-only.
+    pub fn open_verified(dev: D) -> Result<(Self, crate::scrub::ScrubReport)> {
+        let mut volume = Self::open(dev)?;
+        let report = volume.scrub();
+        Ok((volume, report))
+    }
+
     /// Mounts subvolume `id`. Subvolume 1 is the default. A snapshot mounts read-only.
     pub fn open_subvolume(dev: D, id: u64) -> Result<Self> {
         let mut store = BlockStore::open(dev)?;
@@ -800,6 +912,13 @@ impl<D: BlockDevice> Volume<D> {
     /// are not built yet (SPEC Appendix B31). The snapshot is durable after `sync` or
     /// `commit`. It can be taken only from a writable subvolume.
     pub fn snapshot(&mut self, name: &str) -> Result<u64> {
+        self.copy_subvolume(name, true)
+    }
+
+    /// Copies this subvolume into a new one named `name` and returns its id. The copy is
+    /// read-only for a snapshot, and writable when `read_only` is false (a read-write
+    /// snapshot). Copying works as described for [`Volume::snapshot`].
+    pub fn copy_subvolume(&mut self, name: &str, read_only: bool) -> Result<u64> {
         if name.is_empty() || name.len() > 255 || name.bytes().any(|b| b == 0) {
             return Err(Error::InvalidName);
         }
@@ -852,10 +971,68 @@ impl<D: BlockDevice> Volume<D> {
             &SubvolumeInfo {
                 id,
                 name: String::from(name),
-                read_only: true,
+                read_only,
             },
         )?;
         Ok(id)
+    }
+
+    /// Deletes subvolume `id`, which may be a snapshot or a writable copy. The default
+    /// subvolume cannot be deleted, and neither can the one this volume is mounted on.
+    ///
+    /// The subvolume's data blocks lose their checksums now. Its trees leave the root tree,
+    /// so the next checkpoint releases every block they reached (SPEC B34). Call
+    /// [`Volume::commit`] to make the deletion durable and to free the space.
+    pub fn delete_subvolume(&mut self, id: u64) -> Result<()> {
+        if id == subvolume::DEFAULT_ID || id == self.subvolume {
+            return Err(Error::InvalidArgument);
+        }
+        if subvolume::info(&mut self.store, id)?.is_none() {
+            return Err(Error::NotFound);
+        }
+        let extents = self.store.get_tree(tree_id::EXTENT, id)?;
+        for (_, value) in btree::range(&mut self.store, &extents, 0, Key::MAX)? {
+            let extent = Extent::decode(&value)?;
+            for block in extent.physical..extent.physical + extent.length {
+                self.store.free_data_block(block)?;
+            }
+        }
+        for tree in [
+            tree_id::EXTENT,
+            tree_id::INODE,
+            tree_id::DIRECTORY,
+            tree_id::XATTR,
+        ] {
+            self.store
+                .put_tree(tree, id, &Tree::empty(u64::from(tree)))?;
+        }
+        subvolume::remove(&mut self.store, id)
+    }
+
+    /// Counts the blocks that subvolume `id` holds: its tree nodes and its data blocks.
+    ///
+    /// Blocks are not shared between subvolumes, so these counts add up to the blocks in
+    /// use, apart from the superblock, the intent log, and the shared checksum tree. Read
+    /// only.
+    pub fn subvolume_usage(&mut self, id: u64) -> Result<SubvolumeUsage> {
+        let mut usage = SubvolumeUsage::default();
+        for tree in [
+            tree_id::INODE,
+            tree_id::DIRECTORY,
+            tree_id::XATTR,
+            tree_id::EXTENT,
+        ] {
+            let handle = self.store.get_tree(tree, id)?;
+            let mut nodes = Vec::new();
+            btree::collect_blocks(&mut self.store, handle.root, &mut nodes)?;
+            usage.metadata_blocks += nodes.len() as u64;
+            if tree == tree_id::EXTENT {
+                for (_, value) in btree::range(&mut self.store, &handle, 0, Key::MAX)? {
+                    usage.data_blocks += Extent::decode(&value)?.length;
+                }
+            }
+        }
+        Ok(usage)
     }
 
     /// Number of free blocks on the device.
@@ -863,11 +1040,21 @@ impl<D: BlockDevice> Volume<D> {
         self.store.allocator().free_blocks()
     }
 
+    /// Counts the references to every reachable block (SPEC B33). Read-only.
+    pub fn reference_counts(&mut self) -> Result<alloc::collections::BTreeMap<u64, u32>> {
+        crate::refcount::count_references(&mut self.store)
+    }
+
     /// Verifies every checksum on the device, across all subvolumes.
     ///
     /// Reads only. Changes are not committed by this call.
     pub fn scrub(&mut self) -> crate::scrub::ScrubReport {
         crate::scrub::scrub(&mut self.store)
+    }
+
+    /// Runs the consistency checker over every subvolume (see [`crate::fsck`]). Read only.
+    pub fn fsck(&mut self) -> Result<crate::fsck::FsckReport> {
+        crate::fsck::check(&mut self.store)
     }
 
     /// Consumes the volume and returns the device, for example to remount it.

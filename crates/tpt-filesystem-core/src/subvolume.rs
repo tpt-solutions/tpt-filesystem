@@ -74,6 +74,13 @@ pub fn create<D: BlockDevice>(store: &mut BlockStore<D>, info: &SubvolumeInfo) -
     store.put_tree(tree_id::SUBVOLUME, 0, &tree)
 }
 
+/// Removes the record of subvolume `id`. Its trees are the caller's to remove.
+pub fn remove<D: BlockDevice>(store: &mut BlockStore<D>, id: u64) -> Result<()> {
+    let mut tree = store.get_tree(tree_id::SUBVOLUME, 0)?;
+    btree::delete(store, &mut tree, Key::from(id))?;
+    store.put_tree(tree_id::SUBVOLUME, 0, &tree)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

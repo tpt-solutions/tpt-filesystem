@@ -1,0 +1,104 @@
+# tpt-filesystem user guide
+
+This guide covers the command-line tools in this repository and what they can and cannot do
+today. The design is in [SPEC.md](../SPEC.md). Open items are in [TODO.md](../TODO.md).
+
+Status: **pre-release.** The on-disk format is not yet frozen for users, and the kernel
+mount has not been run on a Linux host. Do not store data you cannot lose.
+
+## Tools
+
+| Command | Purpose | Writes to the image? |
+| --- | --- | --- |
+| `tpt-filesystem-mkfs` | Format an image file with an empty root directory | Yes (creates the image) |
+| `tpt-filesystem-scrub` | Verify every metadata node and data checksum | Replays the intent log if one is pending |
+| `tpt-filesystem-fsck` | Check directories, inodes, link and block counts, extents, checksums, and block accounting | Replays the intent log if one is pending |
+| `tpt-filesystem-bench` | Time sequential and small-file workloads on a scratch image | Uses its own scratch image |
+| `tpt-filesystem-fuse` | Mount an image through FUSE (Linux) | Yes |
+
+Run `scrub` and `fsck` on images that are not mounted.
+
+## Make an image
+
+```bash
+tpt-filesystem-mkfs --size 256M --block-size 4096 --checksum crc32c disk.img
+```
+
+Flags:
+
+- `--size` accepts K, M and G suffixes.
+- `--block-size` is 512 to 65536 bytes. Blocks are the unit of allocation, so small files
+  use a whole block each.
+- `--checksum` is `crc32c` (default) or `sha256`.
+- `--force` overwrites an existing image. Without it, mkfs refuses.
+
+## Check an image
+
+```bash
+tpt-filesystem-scrub disk.img
+tpt-filesystem-fsck disk.img
+```
+
+Both exit 0 when clean, 2 when they find damage, and 1 when the image cannot be opened.
+
+`fsck` reports problems by kind:
+
+- an inode that is not reachable from the root (orphan);
+- a directory entry that names a missing inode;
+- a link count or block count that disagrees with what is reachable;
+- a mapped block that is free, or mapped by two extents;
+- a data block with no checksum, or a checksum for an unmapped block;
+- a block referenced more than once, or a device whose blocks in use do not match.
+
+**Limits of `fsck`:**
+
+- It does not repair. A repair mode is not built.
+- It checks only what is reachable from the root. Damage that reaches nothing and is not in
+  the accounting is found only through the block counts.
+- Opening an image replays a pending intent log, which writes to the image.
+
+## Mount (Linux)
+
+```bash
+sudo tpt-filesystem-fuse disk.img /mnt/tpt
+```
+
+The mount needs root and `/dev/fuse`. The driver speaks the kernel FUSE protocol (ABI 7.31)
+directly. It has been tested on Windows against an in-memory volume, but the mount has not
+yet been run on a Linux kernel. Expect rough edges.
+
+Supported: create, read, write, truncate, mkdir, rmdir, unlink, rename, hard and symbolic
+links, chmod, chown, timestamps set with `utimensat`, extended attributes, POSIX ACLs, and
+`statfs`.
+
+Not supported: `..` in directory listings (it names the directory itself), file attributes
+such as immutable, inline data for small files, and per-subvolume mounts.
+
+## Snapshots and subvolumes
+
+The API (not yet a command) offers:
+
+- `Volume::snapshot(name)`: a read-only copy of the subvolume. It copies the data, so it
+  costs as much space as the source.
+- `Volume::copy_subvolume(name, read_only)`: a copy that can be writable.
+- `Volume::delete_subvolume(id)`: removes a subvolume and frees its blocks at the next
+  commit. The default subvolume cannot be deleted, nor can the one a volume is mounted on.
+- `Volume::subvolume_usage(id)`: blocks held by a subvolume.
+- `Volume::repair_from_snapshots()`: rewrites damaged data blocks from a snapshot copy that
+  verifies.
+
+Snapshots are not shared copy-on-write yet, so they are not instant.
+
+## Durability
+
+Changes are durable after `sync` (logged) or `commit` (checkpointed). A crash loses changes
+made after the last `sync` or `commit`, and never leaves a half-applied transaction. The
+crash tests cover every write point of a sample workload, but not torn writes inside one
+block.
+
+## Known gaps
+
+- No multi-device support, quotas, send/receive, online resize, reflinks, or defragmentation.
+- Compression is not built. Only the block cache exists (4096 blocks by default).
+- Metadata is not repaired.
+- The management CLI (`tpt-fs`) is not built.

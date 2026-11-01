@@ -74,10 +74,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tpt-filesystem-bench"
+version = "0.1.0"
+dependencies = [
+ "tpt-filesystem-core",
+]
+
+[[package]]
 name = "tpt-filesystem-core"
 version = "0.1.0"
 dependencies = [
  "sha2",
+]
+
+[[package]]
+name = "tpt-filesystem-fsck"
+version = "0.1.0"
+dependencies = [
+ "tpt-filesystem-core",
 ]
 
 [[package]]

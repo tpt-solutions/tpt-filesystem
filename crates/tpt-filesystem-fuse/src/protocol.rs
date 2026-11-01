@@ -104,6 +104,14 @@ pub mod setattr {
     pub const GID: u32 = 1 << 2;
     /// The size is set.
     pub const SIZE: u32 = 1 << 3;
+    /// The access time is set to the value in the request.
+    pub const ATIME: u32 = 1 << 4;
+    /// The modification time is set to the value in the request.
+    pub const MTIME: u32 = 1 << 5;
+    /// The access time is set to the current time.
+    pub const ATIME_NOW: u32 = 1 << 7;
+    /// The modification time is set to the current time.
+    pub const MTIME_NOW: u32 = 1 << 8;
 }
 
 /// The fields of a request header the driver uses.

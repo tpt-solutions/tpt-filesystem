@@ -6,8 +6,8 @@
 //! new nodes along the changed path and frees the old ones through the [`NodeStore`].
 //! The store defers reuse of freed nodes until commit.
 //!
-//! Deletion does not rebalance. Underfull nodes stay until their last entry is removed.
-//! Depth stays uniform and keys stay sorted. Rebalancing is a later step.
+//! Deletion merges an underfull node with a sibling when the two fit in one node. It does
+//! not redistribute entries between siblings. Depth stays uniform and keys stay sorted.
 
 use alloc::vec::Vec;
 
@@ -55,9 +55,10 @@ pub trait NodeStore {
     /// Reads and returns the raw bytes of block `ptr`.
     fn read_block(&mut self, ptr: u64) -> Result<Vec<u8>>;
     /// Allocates a new block, writes `bytes` to it, and returns its number.
+    ///
+    /// Blocks that stop being referenced are not reported. The store finds them at commit
+    /// by comparing reachable blocks (SPEC.md Appendix B34).
     fn write_new_block(&mut self, bytes: &[u8]) -> Result<u64>;
-    /// Marks block `ptr` as no longer referenced by the current tree.
-    fn free_block(&mut self, ptr: u64) -> Result<()>;
 }
 
 /// A handle to one tree: its root block (0 = empty) and tree type.
@@ -254,12 +255,6 @@ fn write_node<S: NodeStore>(store: &mut S, tree: &Tree, node: &Node) -> Result<u
     store.write_new_block(&bytes)
 }
 
-fn replace_node<S: NodeStore>(store: &mut S, tree: &Tree, old: u64, node: &Node) -> Result<u64> {
-    let new = write_node(store, tree, node)?;
-    store.free_block(old)?;
-    Ok(new)
-}
-
 /// Index of the child whose range contains `key`. Keys below the first entry map to 0.
 fn child_index(children: &[(Key, u64)], key: Key) -> usize {
     children
@@ -338,7 +333,7 @@ fn insert_rec<S: NodeStore>(
                 Ok(i) => items[i].1 = value.to_vec(),
                 Err(i) => items.insert(i, (key, value.to_vec())),
             }
-            finish_leaf(store, tree, ptr, items)
+            finish_leaf(store, tree, items)
         }
         Node::Internal(mut children) => {
             let idx = child_index(&children, key);
@@ -347,7 +342,7 @@ fn insert_rec<S: NodeStore>(
             if let Some((sep, right)) = split {
                 children.insert(idx + 1, (sep, right));
             }
-            finish_internal(store, tree, ptr, children)
+            finish_internal(store, tree, children)
         }
     }
 }
@@ -355,7 +350,6 @@ fn insert_rec<S: NodeStore>(
 fn finish_leaf<S: NodeStore>(
     store: &mut S,
     tree: &Tree,
-    old: u64,
     mut items: Vec<(Key, Vec<u8>)>,
 ) -> Result<(u64, Split)> {
     let block_size = store.block_size();
@@ -366,7 +360,7 @@ fn finish_leaf<S: NodeStore>(
             .map(|(_, v)| LEAF_ENTRY_OVERHEAD + v.len())
             .sum::<usize>();
     if len <= block_size {
-        let new = replace_node(store, tree, old, &Node::Leaf(items))?;
+        let new = write_node(store, tree, &Node::Leaf(items))?;
         return Ok((new, None));
     }
     let sizes: Vec<usize> = items
@@ -378,19 +372,17 @@ fn finish_leaf<S: NodeStore>(
     let sep = right[0].0;
     let left_ptr = write_node(store, tree, &Node::Leaf(items))?;
     let right_ptr = write_node(store, tree, &Node::Leaf(right))?;
-    store.free_block(old)?;
     Ok((left_ptr, Some((sep, right_ptr))))
 }
 
 fn finish_internal<S: NodeStore>(
     store: &mut S,
     tree: &Tree,
-    old: u64,
     mut children: Vec<(Key, u64)>,
 ) -> Result<(u64, Split)> {
     let block_size = store.block_size();
     if HEADER + FOOTER + children.len() * INTERNAL_ENTRY <= block_size {
-        let new = replace_node(store, tree, old, &Node::Internal(children))?;
+        let new = write_node(store, tree, &Node::Internal(children))?;
         return Ok((new, None));
     }
     let mid = children.len() / 2;
@@ -398,7 +390,6 @@ fn finish_internal<S: NodeStore>(
     let sep = right[0].0;
     let left_ptr = write_node(store, tree, &Node::Internal(children))?;
     let right_ptr = write_node(store, tree, &Node::Internal(right))?;
-    store.free_block(old)?;
     Ok((left_ptr, Some((sep, right_ptr))))
 }
 
@@ -432,10 +423,9 @@ fn delete_rec<S: NodeStore>(store: &mut S, tree: &Tree, ptr: u64, key: Key) -> R
             };
             items.remove(i);
             if items.is_empty() {
-                store.free_block(ptr)?;
                 return Ok(Removed::Empty);
             }
-            let new = replace_node(store, tree, ptr, &Node::Leaf(items))?;
+            let new = write_node(store, tree, &Node::Leaf(items))?;
             Ok(Removed::Updated(new))
         }
         Node::Internal(mut children) => {
@@ -444,21 +434,64 @@ fn delete_rec<S: NodeStore>(store: &mut S, tree: &Tree, ptr: u64, key: Key) -> R
                 Removed::NotFound => Ok(Removed::NotFound),
                 Removed::Updated(child) => {
                     children[idx].1 = child;
-                    let new = replace_node(store, tree, ptr, &Node::Internal(children))?;
+                    merge_with_sibling(store, tree, &mut children, idx)?;
+                    let new = write_node(store, tree, &Node::Internal(children))?;
                     Ok(Removed::Updated(new))
                 }
                 Removed::Empty => {
                     children.remove(idx);
                     if children.is_empty() {
-                        store.free_block(ptr)?;
                         return Ok(Removed::Empty);
                     }
-                    let new = replace_node(store, tree, ptr, &Node::Internal(children))?;
+                    let new = write_node(store, tree, &Node::Internal(children))?;
                     Ok(Removed::Updated(new))
                 }
             }
         }
     }
+}
+
+/// Merges child `idx` with an adjacent sibling when the child is at most half full and the
+/// two together fit in one node. Both are at the same level, so depth stays uniform. The
+/// merged node keeps the left entry's key, so the parent's keys stay valid. Nothing is
+/// written unless the merge happens.
+fn merge_with_sibling<S: NodeStore>(
+    store: &mut S,
+    tree: &Tree,
+    children: &mut Vec<(Key, u64)>,
+    idx: usize,
+) -> Result<()> {
+    if children.len() < 2 {
+        return Ok(());
+    }
+    let (child, _) = read_node(store, children[idx].1)?;
+    if node_len(&child) > store.block_size() / 2 {
+        return Ok(());
+    }
+    let left = if idx + 1 < children.len() {
+        idx
+    } else {
+        idx - 1
+    };
+    let (left_node, _) = read_node(store, children[left].1)?;
+    let (right_node, _) = read_node(store, children[left + 1].1)?;
+    let merged = match (left_node, right_node) {
+        (Node::Leaf(mut a), Node::Leaf(b)) => {
+            a.extend(b);
+            Node::Leaf(a)
+        }
+        (Node::Internal(mut a), Node::Internal(b)) => {
+            a.extend(b);
+            Node::Internal(a)
+        }
+        _ => return Err(Error::CorruptNode),
+    };
+    if node_len(&merged) > store.block_size() {
+        return Ok(());
+    }
+    children[left].1 = write_node(store, tree, &merged)?;
+    children.remove(left + 1);
+    Ok(())
 }
 
 /// Lowers the root while it is an internal node with a single child.
@@ -467,9 +500,7 @@ fn collapse_root<S: NodeStore>(store: &mut S, tree: &mut Tree) -> Result<()> {
         let (node, _) = read_node(store, tree.root)?;
         match node {
             Node::Internal(children) if children.len() == 1 => {
-                let old = tree.root;
                 tree.root = children[0].1;
-                store.free_block(old)?;
             }
             _ => break,
         }
@@ -647,13 +678,46 @@ mod tests {
     }
 
     #[test]
+    fn deleting_most_keys_merges_nodes_and_keeps_the_rest() {
+        // Nothing is released before a commit, so the device must hold every path copy.
+        let mut store = new_store(512, 8 * 1024 * 1024);
+        let mut tree = Tree::empty(7);
+        for k in 0..400u64 {
+            insert(&mut store, &mut tree, Key::from(k), &value(k)).unwrap();
+        }
+        let mut before = Vec::new();
+        collect_blocks(&mut store, tree.root, &mut before).unwrap();
+
+        for k in (0..400u64).filter(|k| k % 10 != 0) {
+            assert!(delete(&mut store, &mut tree, Key::from(k)).unwrap());
+        }
+        let mut after = Vec::new();
+        collect_blocks(&mut store, tree.root, &mut after).unwrap();
+        assert!(
+            after.len() * 3 <= before.len(),
+            "{} nodes after deleting, {} before",
+            after.len(),
+            before.len()
+        );
+
+        for k in 0..400u64 {
+            let found = get(&mut store, &tree, Key::from(k)).unwrap();
+            assert_eq!(found.is_some(), k % 10 == 0, "key {k}");
+        }
+        let items = range(&mut store, &tree, 0, Key::MAX).unwrap();
+        assert_eq!(items.len(), 40);
+        assert!(items.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    #[test]
     fn corrupted_node_is_rejected_at_mount() {
         let mut store = new_store(512, 256 * 1024);
-        let mut tree = Tree::empty(3);
+        // Not the extent tree type: its values must decode as extents.
+        let mut tree = Tree::empty(7);
         for k in 0..5u64 {
             insert(&mut store, &mut tree, Key::from(k), &value(k)).unwrap();
         }
-        store.put_tree(3, 0, &tree).unwrap();
+        store.put_tree(7, 0, &tree).unwrap();
         store.commit().unwrap();
 
         let root = tree.root;

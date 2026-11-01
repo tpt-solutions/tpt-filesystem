@@ -19,11 +19,13 @@ use alloc::vec::Vec;
 use crate::allocator::Allocator;
 use crate::block::BlockDevice;
 use crate::btree::{self, Key, NodeStore, Tree};
+use crate::cache::{self, BlockCache, CacheStats};
 use crate::checksum::ChecksumAlgorithm;
 use crate::error::{Error, Result};
 use crate::extent::Extent;
 use crate::intent_log::{self, IntentLog, LoggedTxn};
 use crate::layout::SUPERBLOCK_SIZE;
+use crate::refcount;
 use crate::superblock::{SUPERBLOCK_COPIES, Superblock, read_newest, write_superblock};
 
 /// Tree identifiers used as the first field of root-tree keys (SPEC.md section 4).
@@ -68,12 +70,14 @@ pub struct BlockStore<D: BlockDevice> {
     sb: Superblock,
     root_tree: Tree,
     allocator: Allocator,
-    pending_free: Vec<u64>,
+    /// Blocks allocated since the last checkpoint, whether or not they are still in use.
+    allocated: Vec<u64>,
     dirty: Vec<(u64, Vec<u8>)>,
     synced_root: u64,
     log: IntentLog,
     data_start: u64,
     read_only: bool,
+    cache: BlockCache,
 }
 
 impl<D: BlockDevice> BlockStore<D> {
@@ -110,12 +114,13 @@ impl<D: BlockDevice> BlockStore<D> {
             sb,
             root_tree,
             allocator: Allocator::new_empty(),
-            pending_free: Vec::new(),
+            allocated: Vec::new(),
             dirty: Vec::new(),
             synced_root,
             log,
             data_start,
             read_only: false,
+            cache: BlockCache::new(cache::DEFAULT_CAPACITY),
         };
 
         // Replay transactions built on the superblock we read. Older ones are already
@@ -128,11 +133,15 @@ impl<D: BlockDevice> BlockStore<D> {
                 if image.len() != store.block_size() {
                     return Err(Error::CorruptNode);
                 }
+                store.cache.remove(*ptr);
                 store.dev.write_at(*ptr * bs, image)?;
             }
         }
         if let Some(last) = replay.last() {
             store.root_tree = Tree::from_root(last.root, ROOT_TREE_TYPE);
+            // The allocator is rebuilt from the replayed root, so the next checkpoint must
+            // release blocks relative to that root, not the superblock's stale one.
+            store.sb.root_tree_ptr = last.root;
         }
 
         store.rebuild_allocator()?;
@@ -257,27 +266,60 @@ impl<D: BlockDevice> BlockStore<D> {
         Ok(())
     }
 
+    /// Sets how many blocks the read cache holds. Zero turns caching off.
+    pub fn set_cache_capacity(&mut self, blocks: usize) {
+        self.cache = BlockCache::new(blocks);
+    }
+
+    /// Lookup counts of the read cache since the store was opened.
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+
     /// Marks this store read-only. Every later write fails with [`Error::ReadOnly`]. Used
     /// when a read-only subvolume is mounted.
     pub fn set_read_only(&mut self, read_only: bool) {
         self.read_only = read_only;
     }
 
-    /// Checkpoints the state: flushes nodes, writes the superblock, reclaims blocks freed
-    /// since the last checkpoint, and resets the intent log.
+    /// Checkpoints the state: flushes nodes, writes the superblock, releases the blocks that
+    /// the new root no longer reaches, and resets the intent log.
+    ///
+    /// A block is released when it is reachable from the checkpointed root or was allocated
+    /// since the last checkpoint, and is not reachable from the new root (SPEC.md B34). This
+    /// releases nodes replaced within one transaction too, which no root refers to.
     pub fn commit(&mut self) -> Result<()> {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
         self.dev.flush()?;
-        self.sb.root_tree_ptr = self.root_tree.root;
+        let old_root = self.sb.root_tree_ptr;
+        let new_root = self.root_tree.root;
+        let released = self.released_blocks(old_root, new_root)?;
+
+        self.sb.root_tree_ptr = new_root;
         write_superblock(&mut self.dev, &mut self.sb)?;
-        for ptr in self.pending_free.drain(..) {
+        for ptr in released {
             self.allocator.free(ptr, 1)?;
         }
+        self.allocated.clear();
         self.dirty.clear();
-        self.synced_root = self.root_tree.root;
+        self.synced_root = new_root;
         self.log.reset(&mut self.dev)
+    }
+
+    /// Blocks that a checkpoint from `old_root` to `new_root` releases, in ascending order.
+    fn released_blocks(&mut self, old_root: u64, new_root: u64) -> Result<Vec<u64>> {
+        if old_root == new_root && self.allocated.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reachable_now = refcount::reachable_blocks(self, new_root)?;
+        let mut candidates = refcount::reachable_blocks(self, old_root)?;
+        candidates.extend(self.allocated.iter().copied());
+        Ok(candidates
+            .into_iter()
+            .filter(|ptr| !reachable_now.contains(ptr))
+            .collect())
     }
 
     /// Allocates one block for file data.
@@ -285,7 +327,9 @@ impl<D: BlockDevice> BlockStore<D> {
     /// Data blocks are not logged. Call [`BlockStore::flush_device`] before
     /// [`BlockStore::sync`] so the data is durable when the mapping that points at it is.
     pub fn alloc_data_block(&mut self) -> Result<u64> {
-        self.allocator.alloc(1)
+        let ptr = self.allocator.alloc(1)?;
+        self.allocated.push(ptr);
+        Ok(ptr)
     }
 
     /// Writes one block of file data at `ptr`, which must come from
@@ -298,6 +342,7 @@ impl<D: BlockDevice> BlockStore<D> {
         if bytes.len() != self.block_size() {
             return Err(Error::CorruptNode);
         }
+        self.cache.remove(ptr);
         self.dev.write_at(ptr * bytes.len() as u64, bytes)?;
         let checksum = self.data_checksum(bytes)?;
         self.put_data_checksum(ptr, &checksum)
@@ -319,14 +364,18 @@ impl<D: BlockDevice> BlockStore<D> {
         }
     }
 
-    /// Frees a data block and removes its checksum, so the checksum tree never holds
-    /// entries for blocks that are not in use.
+    /// Removes the checksum of data block `ptr`, so the checksum tree never holds entries for
+    /// blocks that are not in use.
+    ///
+    /// The block itself returns to the free pool at the next checkpoint, once no reachable
+    /// tree refers to it. Call this after the extent that mapped the block has been replaced
+    /// or removed.
     pub fn free_data_block(&mut self, ptr: u64) -> Result<()> {
         let mut tree = self.get_tree(tree_id::CHECKSUM, 0)?;
         if btree::delete(self, &mut tree, Key::from(ptr))? {
             self.put_tree(tree_id::CHECKSUM, 0, &tree)?;
         }
-        self.free_block(ptr)
+        Ok(())
     }
 
     /// Checksum of a data block, truncated to the width stored in the checksum tree.
@@ -385,9 +434,13 @@ impl<D: BlockDevice> NodeStore for BlockStore<D> {
 
     fn read_block(&mut self, ptr: u64) -> Result<Vec<u8>> {
         self.check_node_ptr(ptr)?;
+        if let Some(bytes) = self.cache.get(ptr) {
+            return Ok(bytes);
+        }
         let block_size = self.block_size();
         let mut buf = alloc::vec![0u8; block_size];
         self.dev.read_at(ptr * block_size as u64, &mut buf)?;
+        self.cache.insert(ptr, &buf);
         Ok(buf)
     }
 
@@ -397,15 +450,11 @@ impl<D: BlockDevice> NodeStore for BlockStore<D> {
         }
         debug_assert_eq!(bytes.len(), self.block_size());
         let ptr = self.allocator.alloc(1)?;
+        self.cache.remove(ptr);
+        self.allocated.push(ptr);
         self.dev.write_at(ptr * bytes.len() as u64, bytes)?;
         self.dirty.push((ptr, bytes.to_vec()));
         Ok(ptr)
-    }
-
-    fn free_block(&mut self, ptr: u64) -> Result<()> {
-        self.check_node_ptr(ptr)?;
-        self.pending_free.push(ptr);
-        Ok(())
     }
 }
 
@@ -585,6 +634,65 @@ mod tests {
             store.commit().unwrap();
         }
         assert_eq!(store.allocator().free_blocks(), baseline);
+    }
+
+    /// Asserts that every block the allocator counts as used is reachable from the
+    /// checkpointed root. This catches blocks that no root refers to (SPEC.md B34).
+    fn assert_no_orphans(store: &mut BlockStore<MemDevice>) {
+        let root = store.superblock().root_tree_ptr;
+        let reachable = refcount::reachable_blocks(store, root).unwrap();
+        let managed = store.superblock().total_blocks - store.data_start;
+        assert_eq!(
+            managed - store.allocator().free_blocks(),
+            reachable.len() as u64
+        );
+    }
+
+    #[test]
+    fn rewrites_within_one_transaction_leave_no_orphans() {
+        let mut store = BlockStore::open(fresh_device(16)).unwrap();
+        let mut tree = store.get_tree(tree_id::INODE, 1).unwrap();
+        // Each insert path-copies the tree, so nodes made earlier in this transaction are
+        // replaced before any checkpoint. No committed root ever refers to them.
+        for k in 0..40u64 {
+            insert(&mut store, &mut tree, Key::from(k), &value(k)).unwrap();
+            store.put_tree(tree_id::INODE, 1, &tree).unwrap();
+        }
+        store.commit().unwrap();
+        assert_no_orphans(&mut store);
+
+        let mut tree = store.get_tree(tree_id::INODE, 1).unwrap();
+        for k in 0..40u64 {
+            assert!(delete(&mut store, &mut tree, Key::from(k)).unwrap());
+            store.put_tree(tree_id::INODE, 1, &tree).unwrap();
+        }
+        store.commit().unwrap();
+        assert_no_orphans(&mut store);
+        assert!(store.get_tree(tree_id::INODE, 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeated_reads_are_served_from_the_cache_and_writes_invalidate_it() {
+        let mut store = BlockStore::open(fresh_device(16)).unwrap();
+        let ptr = store.alloc_data_block().unwrap();
+        store.write_data_block(ptr, &[7u8; 512]).unwrap();
+
+        let before = store.cache_stats();
+        assert_eq!(store.read_data_block(ptr).unwrap(), [7u8; 512]);
+        assert_eq!(store.read_data_block(ptr).unwrap(), [7u8; 512]);
+        assert!(store.cache_stats().hits >= before.hits + 2);
+
+        store.write_data_block(ptr, &[8u8; 512]).unwrap();
+        assert_eq!(
+            store.read_data_block(ptr).unwrap(),
+            [8u8; 512],
+            "no stale bytes"
+        );
+
+        store.set_cache_capacity(0);
+        let before = store.cache_stats();
+        store.read_data_block(ptr).unwrap();
+        assert_eq!(store.cache_stats().hits, before.hits, "caching is off");
     }
 
     #[test]

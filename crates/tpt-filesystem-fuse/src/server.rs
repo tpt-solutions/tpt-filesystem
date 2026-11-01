@@ -32,6 +32,16 @@ fn arg_u32(body: &[u8], off: usize) -> Result<u32, i32> {
     p::u32_at(body, off).ok_or(errno::EINVAL)
 }
 
+/// Reads a timestamp given as seconds at `sec_off` and nanoseconds at `nsec_off`, and
+/// returns it in nanoseconds, the unit the volume stores.
+fn time_ns(body: &[u8], sec_off: usize, nsec_off: usize) -> Result<u64, i32> {
+    let secs = arg_u64(body, sec_off)?;
+    let nanos = arg_u32(body, nsec_off)?;
+    Ok(secs
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u64::from(nanos)))
+}
+
 fn arg_u64(body: &[u8], off: usize) -> Result<u64, i32> {
     p::u64_at(body, off).ok_or(errno::EINVAL)
 }
@@ -278,6 +288,18 @@ impl<D: BlockDevice> Server<D> {
         if valid & setattr::MODE != 0 {
             let mode = arg_u32(body, 68)?;
             core(self.vol.set_mode(ino, mode & 0o7777, now))?;
+        }
+        let time_bits = setattr::ATIME | setattr::MTIME | setattr::ATIME_NOW | setattr::MTIME_NOW;
+        if valid & time_bits != 0 {
+            let atime = (valid & setattr::ATIME != 0)
+                .then(|| time_ns(body, 32, 56))
+                .transpose()?;
+            let mtime = (valid & setattr::MTIME != 0)
+                .then(|| time_ns(body, 40, 60))
+                .transpose()?;
+            let atime = atime.or((valid & setattr::ATIME_NOW != 0).then_some(now));
+            let mtime = mtime.or((valid & setattr::MTIME_NOW != 0).then_some(now));
+            core(self.vol.set_times(ino, atime, mtime, now))?;
         }
         if valid & (setattr::UID | setattr::GID) != 0 {
             let uid = if valid & setattr::UID != 0 {
@@ -651,6 +673,35 @@ mod tests {
             call(&mut s, request(op::GETXATTR, file, ROOT_CALLER, &small)).0,
             -errno::ERANGE
         );
+    }
+
+    #[test]
+    fn setattr_sets_explicit_access_and_modification_times() {
+        let mut s = server();
+        let (_, entry) = call(
+            &mut s,
+            request(
+                op::CREATE,
+                FUSE_ROOT,
+                ROOT_CALLER,
+                &create_body(0o100644, 0, "t"),
+            ),
+        );
+        let file = entry_nodeid(&entry);
+
+        let mut body = alloc::vec![0u8; 88];
+        put_u32(&mut body, 0, setattr::ATIME | setattr::MTIME);
+        // The request carries seconds and nanoseconds separately.
+        put_u64(&mut body, 32, 1_500_000_000);
+        put_u32(&mut body, 56, 0);
+        put_u64(&mut body, 40, 2_000_000_000);
+        put_u32(&mut body, 60, 123);
+        let (err, out) = call(&mut s, request(op::SETATTR, file, ROOT_CALLER, &body));
+        assert_eq!(err, 0);
+        // attr_out: 16-byte header, then fuse_attr with atime at +24 and mtime at +32.
+        assert_eq!(get_u64(&out, 16 + 24), 1_500_000_000);
+        assert_eq!(get_u64(&out, 16 + 32), 2_000_000_000);
+        assert_eq!(get_u32(&out, 16 + 52), 123, "nanoseconds of mtime survive");
     }
 
     #[test]
