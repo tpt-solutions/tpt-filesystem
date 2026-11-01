@@ -85,8 +85,8 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [ ] Bounds-safety review; `#![forbid(unsafe_code)]` where possible, audit remaining `unsafe` (workspace currently `unsafe_code = "deny"`)
 
 ## Phase 2 – POSIX & FUSE (`tpt-filesystem-posix`, `tpt-filesystem-fuse`)
-- [~] `permissions.rs` UID/GID/mode checks — done: owner, group and other bits on every operation; chmod by owner; chown by root; uid 0 bypass (SPEC B22); supplementary groups, up to 16 (SPEC B25). **Not done:** ACLs
-- [ ] `acl.rs` POSIX ACLs
+- [x] `permissions.rs` UID/GID/mode checks — owner, group and other bits on every operation; chmod by owner; chown by root; uid 0 bypass (SPEC B22); supplementary groups, up to 16 (SPEC B25)
+- [x] `acl.rs` POSIX access ACLs — stored as `system.posix_acl_access`; named users and groups limited by the mask; chmod keeps the mask in step; validation; freed with the file (SPEC B26). 8 tests in `tests/acl.rs`. **Not done:** default ACLs on directories (inheritance), ACL-aware mode-bit inheritance on create
 - [x] `xattr.rs` extended attributes — per-subvolume xattr tree keyed `(inode, name hash)`; `Volume::setxattr`, `getxattr`, `listxattr`, `removexattr`; owner-or-root to write, read bit to read; freed with the inode on unlink, rename replacement, and rmdir (SPEC B24). 7 tests in `tests/xattr.rs`, including a no-leak check and remount. **Limit:** a value must fit in one leaf (about 300 bytes at 1 KiB blocks); no overflow pages yet
 - [x] `symlink.rs` and `hardlink.rs` — `Volume::symlink`, `readlink`, `link`; hard-link data freed only with the last name; directories refused for hard links; symlink targets stored inline (limit about 190 bytes at 1 KiB blocks)
 - [ ] `special.rs` (devices, FIFOs, sockets)

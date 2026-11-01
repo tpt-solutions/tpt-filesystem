@@ -8,6 +8,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::acl::{self, Entry};
 use crate::block::BlockDevice;
 use crate::btree::max_value_len;
 use crate::directory::{self, DirEntry};
@@ -55,6 +56,17 @@ impl<D: BlockDevice> Volume<D> {
         }
         node.mode = (node.mode & S_IFMT) | (permissions & PERMISSION_MASK);
         node.ctime = now;
+        if let Some(bytes) = xattr::get(&mut self.store, self.subvolume, ino, acl::ACCESS_XATTR)? {
+            let mut entries = acl::decode(&bytes)?;
+            acl::sync_from_mode(&mut entries, node.mode);
+            xattr::set(
+                &mut self.store,
+                self.subvolume,
+                ino,
+                acl::ACCESS_XATTR,
+                &acl::encode(&entries),
+            )?;
+        }
         inode::put(&mut self.store, self.subvolume, &node)
     }
 
@@ -356,6 +368,10 @@ impl<D: BlockDevice> Volume<D> {
     pub fn setxattr(&mut self, ino: u64, name: &str, value: &[u8], now: u64) -> Result<()> {
         let mut node = self.existing(ino)?;
         self.check_owner(&node)?;
+        if name == acl::ACCESS_XATTR {
+            // The ACL has its own validated path; see set_acl.
+            return Err(Error::InvalidArgument);
+        }
         xattr::set(&mut self.store, self.subvolume, ino, name, value)?;
         node.ctime = now;
         inode::put(&mut self.store, self.subvolume, &node)
@@ -381,9 +397,52 @@ impl<D: BlockDevice> Volume<D> {
     pub fn removexattr(&mut self, ino: u64, name: &str, now: u64) -> Result<()> {
         let mut node = self.existing(ino)?;
         self.check_owner(&node)?;
+        if name == acl::ACCESS_XATTR {
+            return Err(Error::InvalidArgument);
+        }
         if !xattr::remove(&mut self.store, self.subvolume, ino, name)? {
             return Err(Error::NotFound);
         }
+        node.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &node)
+    }
+
+    /// Replaces the access ACL of `ino` with `entries`. Only the owner or root may do this.
+    ///
+    /// The entries are validated first ([`acl::validate`]). The mode bits are then set to
+    /// match them, with the mask as the group class.
+    pub fn set_acl(&mut self, ino: u64, entries: &[Entry], now: u64) -> Result<()> {
+        let mut node = self.existing(ino)?;
+        self.check_owner(&node)?;
+        acl::validate(entries)?;
+        xattr::set(
+            &mut self.store,
+            self.subvolume,
+            ino,
+            acl::ACCESS_XATTR,
+            &acl::encode(entries),
+        )?;
+        node.mode = (node.mode & S_IFMT) | acl::mode_bits(entries);
+        node.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &node)
+    }
+
+    /// Returns the access ACL of `ino`, or `None` if it uses only mode bits.
+    pub fn get_acl(&mut self, ino: u64) -> Result<Option<Vec<Entry>>> {
+        let node = self.existing(ino)?;
+        self.check(&node, permissions::READ)?;
+        match xattr::get(&mut self.store, self.subvolume, ino, acl::ACCESS_XATTR)? {
+            None => Ok(None),
+            Some(bytes) => acl::decode(&bytes).map(Some),
+        }
+    }
+
+    /// Removes the access ACL of `ino`. The mode bits stay as they are. Only the owner or
+    /// root may do this.
+    pub fn clear_acl(&mut self, ino: u64, now: u64) -> Result<()> {
+        let mut node = self.existing(ino)?;
+        self.check_owner(&node)?;
+        xattr::remove(&mut self.store, self.subvolume, ino, acl::ACCESS_XATTR)?;
         node.ctime = now;
         inode::put(&mut self.store, self.subvolume, &node)
     }
@@ -592,8 +651,18 @@ impl<D: BlockDevice> Volume<D> {
         inode::get(&mut self.store, self.subvolume, ino)?.ok_or(Error::NotFound)
     }
 
-    fn check(&self, node: &Inode, want: u32) -> Result<()> {
-        if permissions::allowed(node, self.cred, want) {
+    /// Checks `want` for `node` against its ACL if it has one, and its mode bits otherwise.
+    fn check(&mut self, node: &Inode, want: u32) -> Result<()> {
+        let granted = match xattr::get(
+            &mut self.store,
+            self.subvolume,
+            node.number,
+            acl::ACCESS_XATTR,
+        )? {
+            None => permissions::allowed(node, self.cred, want),
+            Some(bytes) => acl::allowed(&acl::decode(&bytes)?, node, self.cred, want),
+        };
+        if granted {
             Ok(())
         } else {
             Err(Error::PermissionDenied)
