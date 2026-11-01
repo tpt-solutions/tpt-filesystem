@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "tpt-fs"
+description = "Management command for tpt-filesystem images: subvolumes, snapshots, quotas, and growth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tpt-filesystem-core = { path = "../tpt-filesystem-core" }

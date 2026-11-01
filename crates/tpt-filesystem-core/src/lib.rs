@@ -30,8 +30,11 @@ pub mod intent_log;
 pub mod layout;
 pub mod mkfs;
 pub mod permissions;
+pub mod quota;
 pub mod refcount;
 pub mod scrub;
+#[cfg(feature = "std")]
+pub mod shared;
 pub mod store;
 pub mod subvolume;
 pub mod superblock;

@@ -266,6 +266,26 @@ impl<D: BlockDevice> BlockStore<D> {
         Ok(())
     }
 
+    /// Grows the filesystem to `total_blocks` blocks. The device must already be that large,
+    /// and the new blocks are free from the next checkpoint. Shrinking is not supported.
+    /// Call [`BlockStore::commit`] to make the new size durable.
+    pub fn grow(&mut self, total_blocks: u64) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        if total_blocks < self.sb.total_blocks {
+            return Err(Error::Unsupported);
+        }
+        let bs = u64::from(self.sb.block_size);
+        if total_blocks > self.dev.size_bytes() / bs {
+            return Err(Error::DeviceTooSmall);
+        }
+        let old = self.sb.total_blocks;
+        self.allocator.free(old, total_blocks - old)?;
+        self.sb.total_blocks = total_blocks;
+        Ok(())
+    }
+
     /// Sets how many blocks the read cache holds. Zero turns caching off.
     pub fn set_cache_capacity(&mut self, blocks: usize) {
         self.cache = BlockCache::new(blocks);
@@ -327,7 +347,16 @@ impl<D: BlockDevice> BlockStore<D> {
     /// Data blocks are not logged. Call [`BlockStore::flush_device`] before
     /// [`BlockStore::sync`] so the data is durable when the mapping that points at it is.
     pub fn alloc_data_block(&mut self) -> Result<u64> {
-        let ptr = self.allocator.alloc(1)?;
+        self.alloc_data_block_near(None)
+    }
+
+    /// Allocates one block for file data, preferring block `hint` so that a run of file blocks
+    /// stays consecutive. Falls back to first fit when `hint` is absent or in use.
+    pub fn alloc_data_block_near(&mut self, hint: Option<u64>) -> Result<u64> {
+        let ptr = match hint.filter(|&block| self.allocator.take(block)) {
+            Some(block) => block,
+            None => self.allocator.alloc(1)?,
+        };
         self.allocated.push(ptr);
         Ok(ptr)
     }
@@ -449,7 +478,7 @@ impl<D: BlockDevice> NodeStore for BlockStore<D> {
             return Err(Error::ReadOnly);
         }
         debug_assert_eq!(bytes.len(), self.block_size());
-        let ptr = self.allocator.alloc(1)?;
+        let ptr = self.allocator.alloc_high(1)?;
         self.cache.remove(ptr);
         self.allocated.push(ptr);
         self.dev.write_at(ptr * bytes.len() as u64, bytes)?;

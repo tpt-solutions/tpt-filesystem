@@ -508,6 +508,54 @@ fn collapse_root<S: NodeStore>(store: &mut S, tree: &mut Tree) -> Result<()> {
     Ok(())
 }
 
+/// Returns the item with the largest key `<= key`, if any.
+///
+/// Descends to `key`. If that leaf holds no such item, the answer is the last item of the
+/// nearest subtree to the left, found by backtracking along the descent path.
+pub fn floor<S: NodeStore>(store: &mut S, tree: &Tree, key: Key) -> Result<Option<(Key, Vec<u8>)>> {
+    if tree.is_empty() {
+        return Ok(None);
+    }
+    let mut path: Vec<(Vec<(Key, u64)>, usize)> = Vec::new();
+    let mut ptr = tree.root;
+    loop {
+        let (node, _) = read_node(store, ptr)?;
+        match node {
+            Node::Leaf(items) => {
+                let at = items.partition_point(|(k, _)| *k <= key);
+                if at > 0 {
+                    return Ok(Some(items[at - 1].clone()));
+                }
+                break;
+            }
+            Node::Internal(children) => {
+                let idx = child_index(&children, key);
+                ptr = children[idx].1;
+                path.push((children, idx));
+            }
+        }
+    }
+    while let Some((children, idx)) = path.pop() {
+        if idx > 0 {
+            return last_item(store, children[idx - 1].1).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// Returns the largest item in the subtree rooted at `ptr`.
+fn last_item<S: NodeStore>(store: &mut S, mut ptr: u64) -> Result<(Key, Vec<u8>)> {
+    loop {
+        let (node, _) = read_node(store, ptr)?;
+        match node {
+            Node::Leaf(mut items) => return items.pop().ok_or(Error::CorruptNode),
+            Node::Internal(children) => {
+                ptr = children.last().ok_or(Error::CorruptNode)?.1;
+            }
+        }
+    }
+}
+
 /// Returns all items with `from <= key <= to`, in key order.
 pub fn range<S: NodeStore>(
     store: &mut S,

@@ -16,15 +16,17 @@
 //! blocks in use plus the fixed areas equal the device.
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::block::BlockDevice;
 use crate::btree::{self, Key, NodeStore};
-use crate::directory;
-use crate::error::Result;
+use crate::directory::{self, DirEntry};
+use crate::error::{Error, Result};
 use crate::extent::Extent;
-use crate::inode::{Inode, ROOT_INODE};
+use crate::inode::{self, FileType, Inode, ROOT_INODE, S_IFDIR};
+use crate::quota;
 use crate::refcount;
 use crate::scrub::{self, ScrubReport};
 use crate::store::{BlockStore, tree_id};
@@ -128,6 +130,24 @@ pub enum Problem {
         /// Number of references found.
         count: u32,
     },
+    /// A quota's count of data blocks disagrees with the blocks the subvolume maps.
+    QuotaBlocks {
+        /// Subvolume id.
+        subvolume: u64,
+        /// Count stored in the quota.
+        stored: u64,
+        /// Count found by the walk.
+        found: u64,
+    },
+    /// A quota's count of inodes disagrees with the inodes the subvolume holds.
+    QuotaInodes {
+        /// Subvolume id.
+        subvolume: u64,
+        /// Count stored in the quota.
+        stored: u64,
+        /// Count found by the walk.
+        found: u64,
+    },
     /// The blocks in use do not add up to the device: the fixed areas, the reachable blocks,
     /// and the free list disagree.
     Accounting {
@@ -200,6 +220,22 @@ impl core::fmt::Display for Problem {
             Problem::ReferenceCount { block, count } => {
                 write!(f, "block {block} is referenced {count} times")
             }
+            Problem::QuotaBlocks {
+                subvolume,
+                stored,
+                found,
+            } => write!(
+                f,
+                "subvolume {subvolume}: quota counts {stored} data blocks, expected {found}"
+            ),
+            Problem::QuotaInodes {
+                subvolume,
+                stored,
+                found,
+            } => write!(
+                f,
+                "subvolume {subvolume}: quota counts {stored} inodes, expected {found}"
+            ),
             Problem::Accounting { expected, found } => {
                 write!(f, "{found} blocks in use, expected {expected}")
             }
@@ -265,6 +301,7 @@ pub fn check<D: BlockDevice>(store: &mut BlockStore<D>) -> Result<FsckReport> {
     for id in ids {
         report.subvolumes += 1;
         check_subvolume(store, id, &free, &mut mapped, &mut report)?;
+        check_quota(store, id, &mut report)?;
     }
 
     check_checksums(store, &mapped, &mut report)?;
@@ -419,6 +456,38 @@ fn check_extents<D: BlockDevice>(
     Ok(())
 }
 
+/// Compares the usage counts of a subvolume's quota, if it has one, with what the walk finds.
+fn check_quota<D: BlockDevice>(
+    store: &mut BlockStore<D>,
+    subvol: u64,
+    report: &mut FsckReport,
+) -> Result<()> {
+    let Some(quota) = quota::get(store, subvol)? else {
+        return Ok(());
+    };
+    let tree = store.get_tree(tree_id::EXTENT, subvol)?;
+    let mut blocks = 0u64;
+    for (_, value) in btree::range(store, &tree, 0, Key::MAX)? {
+        blocks += Extent::decode(&value)?.length;
+    }
+    let inodes = quota::count_inodes(store, subvol)?;
+    if quota.used_blocks != blocks {
+        report.problems.push(Problem::QuotaBlocks {
+            subvolume: subvol,
+            stored: quota.used_blocks,
+            found: blocks,
+        });
+    }
+    if quota.used_inodes != inodes {
+        report.problems.push(Problem::QuotaInodes {
+            subvolume: subvol,
+            stored: quota.used_inodes,
+            found: inodes,
+        });
+    }
+    Ok(())
+}
+
 fn check_checksums<D: BlockDevice>(
     store: &mut BlockStore<D>,
     mapped: &BTreeSet<u64>,
@@ -439,6 +508,160 @@ fn check_checksums<D: BlockDevice>(
         }
     }
     Ok(())
+}
+
+/// What a repair pass changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepairSummary {
+    /// Problems the pass fixed, as the checker found them before the pass.
+    pub fixed: Vec<Problem>,
+    /// Problems the pass could not fix. These are as the checker finds them afterwards.
+    pub remaining: Vec<Problem>,
+}
+
+/// Repairs what can be repaired without guessing, checkpoints the result, and checks it again.
+/// The block accounting is only meaningful on a checkpointed state, so the checkpoint comes
+/// before the final check.
+///
+/// Repaired: dangling entries are removed; orphaned inodes are linked into `lost+found`
+/// under their inode number (the directory is created if absent); link and block counts are
+/// set to what the walk finds; stale checksums are removed. Not repaired: corrupt inodes,
+/// corrupt extents, missing checksums, a missing root, and damaged data (see
+/// `Volume::repair_from_snapshots`).
+pub fn repair<D: BlockDevice>(store: &mut BlockStore<D>, now: u64) -> Result<RepairSummary> {
+    let before = check(store)?;
+    let mut fixed = Vec::new();
+    for problem in &before.problems {
+        let applied = match problem {
+            Problem::DanglingEntry {
+                subvolume,
+                dir,
+                name,
+                ..
+            } => directory::remove(store, *subvolume, *dir, name)?.is_some(),
+            Problem::StaleChecksum { block } => {
+                let mut tree = store.get_tree(tree_id::CHECKSUM, 0)?;
+                let removed = btree::delete(store, &mut tree, Key::from(*block))?;
+                store.put_tree(tree_id::CHECKSUM, 0, &tree)?;
+                removed
+            }
+            Problem::OrphanInode { subvolume, inode } => {
+                reattach_orphan(store, *subvolume, *inode, now)?
+            }
+            _ => false,
+        };
+        if applied {
+            fixed.push(problem.clone());
+        }
+    }
+
+    // Counts depend on the names the steps above added or removed, so they are read again.
+    let after = check(store)?;
+    for problem in &after.problems {
+        match problem {
+            Problem::LinkCount {
+                subvolume,
+                inode,
+                found,
+                ..
+            } => {
+                if let Some(mut node) = inode::get(store, *subvolume, *inode)? {
+                    node.nlink = *found;
+                    inode::put(store, *subvolume, &node)?;
+                    fixed.push(problem.clone());
+                }
+            }
+            Problem::BlockCount {
+                subvolume,
+                inode,
+                found,
+                ..
+            } => {
+                if let Some(mut node) = inode::get(store, *subvolume, *inode)? {
+                    node.blocks = *found;
+                    inode::put(store, *subvolume, &node)?;
+                    fixed.push(problem.clone());
+                }
+            }
+            Problem::QuotaBlocks {
+                subvolume, found, ..
+            } => {
+                if let Some(mut quota) = quota::get(store, *subvolume)? {
+                    quota.used_blocks = *found;
+                    quota::put(store, *subvolume, &quota)?;
+                    fixed.push(problem.clone());
+                }
+            }
+            Problem::QuotaInodes {
+                subvolume, found, ..
+            } => {
+                if let Some(mut quota) = quota::get(store, *subvolume)? {
+                    quota.used_inodes = *found;
+                    quota::put(store, *subvolume, &quota)?;
+                    fixed.push(problem.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    store.commit()?;
+    let remaining = check(store)?.problems;
+    Ok(RepairSummary { fixed, remaining })
+}
+
+/// Links orphan `ino` into `lost+found` under the name `inode-<ino>`. Returns false when the
+/// inode cannot be linked: it does not decode, its type is unknown, or `lost+found` is taken
+/// by something other than a directory.
+fn reattach_orphan<D: BlockDevice>(
+    store: &mut BlockStore<D>,
+    subvol: u64,
+    ino: u64,
+    now: u64,
+) -> Result<bool> {
+    let Some(node) = inode::get(store, subvol, ino)? else {
+        return Ok(false);
+    };
+    let Some(file_type) = FileType::from_mode(node.mode) else {
+        return Ok(false);
+    };
+    let Some(lost) = lost_and_found(store, subvol, now)? else {
+        return Ok(false);
+    };
+    let entry = DirEntry {
+        inode: ino,
+        file_type,
+        name: format!("inode-{ino}"),
+    };
+    match directory::add(store, subvol, lost, entry) {
+        Ok(()) => Ok(true),
+        Err(Error::AlreadyExists) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Returns the inode of the `lost+found` directory in the root, creating it if absent. Returns
+/// `None` if the name is taken by something that is not a directory.
+fn lost_and_found<D: BlockDevice>(
+    store: &mut BlockStore<D>,
+    subvol: u64,
+    now: u64,
+) -> Result<Option<u64>> {
+    if let Some(entry) = directory::lookup(store, subvol, ROOT_INODE, "lost+found")? {
+        return Ok((entry.file_type == FileType::Directory).then_some(entry.inode));
+    }
+    let ino = inode::allocate(store, subvol)?;
+    inode::put(store, subvol, &Inode::new(ino, S_IFDIR | 0o700, now))?;
+    directory::add(
+        store,
+        subvol,
+        ROOT_INODE,
+        DirEntry {
+            inode: ino,
+            file_type: FileType::Directory,
+            name: "lost+found".into(),
+        },
+    )?;
+    Ok(Some(ino))
 }
 
 fn check_accounting<D: BlockDevice>(

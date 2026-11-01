@@ -21,7 +21,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace --all-targets
-      - run: cargo test --workspace
+      # The proofs need z3, which only the proofs job installs.
+      - run: cargo test --workspace --exclude tpt-filesystem-proofs
+
+  proofs:
+    name: Verification conditions (z3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install z3
+        run: sudo apt-get update && sudo apt-get install -y z3
+      - run: z3 --version
+      - run: cargo test -p tpt-filesystem-proofs
 
   fmt:
     name: Format

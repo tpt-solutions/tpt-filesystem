@@ -67,6 +67,8 @@ pub enum Error {
     Unsupported,
     /// The subvolume is read-only, such as a snapshot.
     ReadOnly,
+    /// The subvolume's quota has no room for the blocks or inodes asked for.
+    QuotaExceeded,
 }
 
 /// Convenience alias for results in this crate.
@@ -105,6 +107,7 @@ impl fmt::Display for Error {
             Error::InvalidArgument => write!(f, "invalid argument"),
             Error::Unsupported => write!(f, "operation not supported yet"),
             Error::ReadOnly => write!(f, "read-only subvolume"),
+            Error::QuotaExceeded => write!(f, "quota exceeded"),
         }
     }
 }

@@ -109,11 +109,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "tpt-filesystem-proofs"
+version = "0.1.0"
+dependencies = [
+ "tpt-filesystem-core",
+ "tpt-proof-contract",
+ "tpt-proof-kernel",
+]
+
+[[package]]
 name = "tpt-filesystem-scrub"
 version = "0.1.0"
 dependencies = [
  "tpt-filesystem-core",
 ]
+
+[[package]]
+name = "tpt-fs"
+version = "0.1.0"
+dependencies = [
+ "tpt-filesystem-core",
+]
+
+[[package]]
+name = "tpt-proof-contract"
+version = "0.0.1"
+source = "git+https://github.com/tpt-solutions/tpt-proof?rev=7476fbf10a8ca72fbabb8350a567e1a8f20c6f81#7476fbf10a8ca72fbabb8350a567e1a8f20c6f81"
+
+[[package]]
+name = "tpt-proof-kernel"
+version = "0.0.1"
+source = "git+https://github.com/tpt-solutions/tpt-proof?rev=7476fbf10a8ca72fbabb8350a567e1a8f20c6f81#7476fbf10a8ca72fbabb8350a567e1a8f20c6f81"
 
 [[package]]
 name = "typenum"

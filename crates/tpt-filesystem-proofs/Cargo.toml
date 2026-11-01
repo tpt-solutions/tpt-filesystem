@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "tpt-filesystem-proofs"
+description = "Verification conditions and proofs for tpt-filesystem, checked with tpt-proof"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# tpt-proof is work in progress and is pinned to a commit. Bump the revision deliberately,
+# and re-run these proofs when you do.
+#
+# Only the kernel and contract crates are used. They have no dependencies, so MIT-only
+# licensing holds. The `tpt-proof` facade pulls in proc macros that depend on `syn`, which
+# depends on `unicode-ident` (MIT OR Apache-2.0 AND Unicode-3.0), and our policy rejects
+# that. See deny.toml.
+[dependencies]
+tpt-proof-contract = { git = "https://github.com/tpt-solutions/tpt-proof", rev = "7476fbf10a8ca72fbabb8350a567e1a8f20c6f81" }
+tpt-proof-kernel = { git = "https://github.com/tpt-solutions/tpt-proof", rev = "7476fbf10a8ca72fbabb8350a567e1a8f20c6f81" }
+tpt-filesystem-core = { path = "../tpt-filesystem-core" }

@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! `tpt-fs`: management commands for a tpt-filesystem image.
+//!
+//! ```text
+//! tpt-fs IMAGE subvolume list [--json]
+//! tpt-fs IMAGE subvolume snapshot NAME
+//! tpt-fs IMAGE subvolume delete ID
+//! tpt-fs IMAGE subvolume usage ID [--json]
+//! tpt-fs IMAGE quota show [--json]
+//! tpt-fs IMAGE quota set [--blocks N] [--inodes N]
+//! tpt-fs IMAGE quota clear
+//! tpt-fs IMAGE grow BYTES
+//! ```
+//!
+//! Subvolume, snapshot and quota commands act on the default subvolume, which is where the
+//! image mounts. `grow` extends the image file to `BYTES` (a K, M or G suffix is allowed) and
+//! then the filesystem. Every change is checkpointed before the command exits. Run these on an
+//! unmounted image.
+//!
+//! Exit status: 0 on success, 1 on any error (the message goes to stderr).
+
+use std::fs::OpenOptions;
+use std::path::Path;
+use std::process::ExitCode;
+
+use tpt_filesystem_core::block::FileDevice;
+use tpt_filesystem_core::quota::{Quota, UNLIMITED};
+use tpt_filesystem_core::subvolume::SubvolumeInfo;
+use tpt_filesystem_core::volume::{SubvolumeUsage, Volume};
+
+const USAGE: &str = "usage:
+  tpt-fs IMAGE subvolume list [--json]
+  tpt-fs IMAGE subvolume snapshot NAME
+  tpt-fs IMAGE subvolume delete ID
+  tpt-fs IMAGE subvolume usage ID [--json]
+  tpt-fs IMAGE quota show [--json]
+  tpt-fs IMAGE quota set [--blocks N] [--inodes N]
+  tpt-fs IMAGE quota clear
+  tpt-fs IMAGE grow BYTES";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) if message == USAGE => {
+            eprintln!("{USAGE}");
+            ExitCode::FAILURE
+        }
+        Err(message) => {
+            eprintln!("tpt-fs: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let (image, rest) = match args {
+        [image, rest @ ..] if !rest.is_empty() => (Path::new(image), rest),
+        _ => return Err(USAGE.into()),
+    };
+    match rest {
+        [cmd, sub, tail @ ..] if cmd == "subvolume" => subvolume(image, sub, tail),
+        [cmd, sub, tail @ ..] if cmd == "quota" => quota(image, sub, tail),
+        [cmd, size] if cmd == "grow" => grow(image, size),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn open(image: &Path) -> Result<Volume<FileDevice>, String> {
+    let dev =
+        FileDevice::open(image).map_err(|e| format!("cannot open {}: {e}", image.display()))?;
+    Volume::open(dev).map_err(|e| format!("cannot mount {}: {e}", image.display()))
+}
+
+fn subvolume(image: &Path, sub: &str, tail: &[String]) -> Result<(), String> {
+    let json = tail.iter().any(|a| a == "--json");
+    match (sub, tail) {
+        ("list", _) => {
+            let mut vol = open(image)?;
+            let subvolumes = vol.subvolumes().map_err(err)?;
+            if json {
+                let items: Vec<String> = subvolumes.iter().map(subvolume_json).collect();
+                println!("[{}]", items.join(","));
+            } else {
+                for s in &subvolumes {
+                    let kind = if s.read_only { "read-only" } else { "writable" };
+                    println!("{}\t{}\t{kind}", s.id, s.name);
+                }
+            }
+            Ok(())
+        }
+        ("snapshot", [name]) => {
+            let mut vol = open(image)?;
+            let id = vol.snapshot(name).map_err(err)?;
+            vol.commit().map_err(err)?;
+            println!("snapshot {name} is subvolume {id}");
+            Ok(())
+        }
+        ("delete", [id]) => {
+            let id = parse_u64(id)?;
+            let mut vol = open(image)?;
+            vol.delete_subvolume(id).map_err(err)?;
+            vol.commit().map_err(err)?;
+            println!("deleted subvolume {id}");
+            Ok(())
+        }
+        ("usage", [id, ..]) => {
+            let id = parse_u64(id)?;
+            let mut vol = open(image)?;
+            let usage = vol.subvolume_usage(id).map_err(err)?;
+            if json {
+                println!("{}", usage_json(id, usage));
+            } else {
+                println!(
+                    "subvolume {id}: {} metadata blocks, {} data blocks",
+                    usage.metadata_blocks, usage.data_blocks
+                );
+            }
+            Ok(())
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn quota(image: &Path, sub: &str, tail: &[String]) -> Result<(), String> {
+    match sub {
+        "show" => {
+            let mut vol = open(image)?;
+            let quota = vol.quota().map_err(err)?;
+            if tail.iter().any(|a| a == "--json") {
+                println!("{}", quota_json(quota));
+            } else {
+                match quota {
+                    None => println!("no quota"),
+                    Some(q) => println!(
+                        "blocks {} of {}, inodes {} of {}",
+                        q.used_blocks,
+                        limit_text(q.limit_blocks),
+                        q.used_inodes,
+                        limit_text(q.limit_inodes)
+                    ),
+                }
+            }
+            Ok(())
+        }
+        "set" => {
+            let mut blocks = None;
+            let mut inodes = None;
+            let mut rest = tail.iter();
+            while let Some(flag) = rest.next() {
+                let value = rest.next().ok_or(USAGE)?;
+                match flag.as_str() {
+                    "--blocks" => blocks = Some(parse_u64(value)?),
+                    "--inodes" => inodes = Some(parse_u64(value)?),
+                    _ => return Err(USAGE.into()),
+                }
+            }
+            if blocks.is_none() && inodes.is_none() {
+                return Err(USAGE.into());
+            }
+            let mut vol = open(image)?;
+            vol.set_quota(blocks, inodes).map_err(err)?;
+            vol.commit().map_err(err)?;
+            println!("quota set");
+            Ok(())
+        }
+        "clear" => {
+            let mut vol = open(image)?;
+            vol.clear_quota().map_err(err)?;
+            vol.commit().map_err(err)?;
+            println!("quota cleared");
+            Ok(())
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn grow(image: &Path, size: &str) -> Result<(), String> {
+    let bytes = parse_size(size)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .open(image)
+        .map_err(|e| format!("cannot open {}: {e}", image.display()))?;
+    let current = file
+        .metadata()
+        .map_err(|e| format!("cannot read {}: {e}", image.display()))?
+        .len();
+    if bytes > current {
+        file.set_len(bytes)
+            .map_err(|e| format!("cannot extend {}: {e}", image.display()))?;
+    }
+    drop(file);
+
+    let mut vol = open(image)?;
+    let block = vol.block_size() as u64;
+    vol.grow(bytes / block).map_err(err)?;
+    vol.commit().map_err(err)?;
+    println!(
+        "{} is now {} blocks of {block} bytes",
+        image.display(),
+        vol.total_blocks()
+    );
+    Ok(())
+}
+
+fn err(error: tpt_filesystem_core::Error) -> String {
+    error.to_string()
+}
+
+/// Parses a decimal number with an optional K, M or G suffix (powers of 1024).
+fn parse_size(text: &str) -> Result<u64, String> {
+    let (digits, factor) = match text.chars().last() {
+        Some('K' | 'k') => (&text[..text.len() - 1], 1u64 << 10),
+        Some('M' | 'm') => (&text[..text.len() - 1], 1u64 << 20),
+        Some('G' | 'g') => (&text[..text.len() - 1], 1u64 << 30),
+        _ => (text, 1),
+    };
+    let value = parse_u64(digits)?;
+    value
+        .checked_mul(factor)
+        .ok_or_else(|| format!("size {text} is too large"))
+}
+
+fn parse_u64(text: &str) -> Result<u64, String> {
+    text.parse().map_err(|_| format!("not a number: {text}"))
+}
+
+fn limit_text(limit: u64) -> String {
+    if limit == UNLIMITED {
+        "unlimited".into()
+    } else {
+        limit.to_string()
+    }
+}
+
+/// Quotes a string for JSON, escaping quotes, backslashes and control characters.
+fn json_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn subvolume_json(s: &SubvolumeInfo) -> String {
+    format!(
+        "{{\"id\":{},\"name\":{},\"read_only\":{}}}",
+        s.id,
+        json_string(&s.name),
+        s.read_only
+    )
+}
+
+fn usage_json(id: u64, usage: SubvolumeUsage) -> String {
+    format!(
+        "{{\"id\":{id},\"metadata_blocks\":{},\"data_blocks\":{}}}",
+        usage.metadata_blocks, usage.data_blocks
+    )
+}
+
+fn quota_json(quota: Option<Quota>) -> String {
+    match quota {
+        None => "null".into(),
+        Some(q) => {
+            let limit = |v: u64| {
+                if v == UNLIMITED {
+                    "null".to_string()
+                } else {
+                    v.to_string()
+                }
+            };
+            format!(
+                "{{\"limit_blocks\":{},\"limit_inodes\":{},\"used_blocks\":{},\"used_inodes\":{}}}",
+                limit(q.limit_blocks),
+                limit(q.limit_inodes),
+                q.used_blocks,
+                q.used_inodes
+            )
+        }
+    }
+}

@@ -92,6 +92,31 @@ fn an_orphaned_file_exits_two_and_is_named() {
 }
 
 #[test]
+fn repair_fixes_an_orphan_and_exits_zero() {
+    let image = TempImage::new("repair");
+    make_image(image.path());
+    {
+        let dev = FileDevice::open(image.path()).unwrap();
+        let mut store = BlockStore::open(dev).unwrap();
+        directory::remove(&mut store, 1, ROOT_INODE, "a").unwrap();
+        store.commit().unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_tpt-filesystem-fsck"))
+        .arg("--repair")
+        .arg(image.path())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("repaired: subvolume 1: inode"), "{text}");
+    assert_eq!(
+        fsck(image.path()).status.code(),
+        Some(0),
+        "the repair is durable"
+    );
+}
+
+#[test]
 fn a_missing_image_exits_one() {
     let out = fsck(Path::new("definitely-not-here.img"));
     assert_eq!(out.status.code(), Some(1));

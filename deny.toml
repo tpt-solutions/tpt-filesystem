@@ -12,3 +12,9 @@ confidence-threshold = 0.9
 
 [bans]
 multiple-versions = "warn"
+
+[sources]
+# The only git source is tpt-proof, pinned to a commit in its manifests. Anything else
+# is denied, so a new git dependency must be added here on purpose.
+unknown-git = "deny"
+allow-git = ["https://github.com/tpt-solutions/tpt-proof"]

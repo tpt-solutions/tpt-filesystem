@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! End-to-end checks of the `tpt-fs` command on scratch images.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use tpt_filesystem_core::block::FileDevice;
+use tpt_filesystem_core::mkfs::{FormatOptions, format};
+use tpt_filesystem_core::volume::Volume;
+
+/// A temporary image, removed when dropped.
+struct TempImage(PathBuf);
+
+impl TempImage {
+    fn new(name: &str) -> Self {
+        Self(std::env::temp_dir().join(format!("tpt-fs-{name}-{}.img", std::process::id())))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempImage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn make_image(path: &Path) {
+    let mut dev = FileDevice::create(path, 1 << 20).unwrap();
+    format(
+        &mut dev,
+        &FormatOptions {
+            block_size: 1024,
+            uuid: [0xE; 16],
+            dir_hash_key: [0xE; 16],
+            creation_time: 0,
+            log_blocks: 16,
+        },
+    )
+    .unwrap();
+    let mut vol = Volume::open(dev).unwrap();
+    vol.create_root(0).unwrap();
+    vol.commit().unwrap();
+}
+
+fn tpt_fs(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tpt-fs"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn path_arg(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+#[test]
+fn snapshots_are_listed_and_deleted() {
+    let image = TempImage::new("snap");
+    make_image(image.path());
+    let img = path_arg(image.path());
+
+    let out = tpt_fs(&[img, "subvolume", "snapshot", "nightly"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listed = stdout(&tpt_fs(&[img, "subvolume", "list", "--json"]));
+    assert!(listed.contains("\"name\":\"nightly\""), "{listed}");
+    assert!(listed.contains("\"read_only\":true"), "{listed}");
+
+    let out = tpt_fs(&[img, "subvolume", "delete", "2"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listed = stdout(&tpt_fs(&[img, "subvolume", "list"]));
+    assert!(!listed.contains("nightly"), "{listed}");
+}
+
+#[test]
+fn the_default_subvolume_cannot_be_deleted() {
+    let image = TempImage::new("default");
+    make_image(image.path());
+    let out = tpt_fs(&[path_arg(image.path()), "subvolume", "delete", "1"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("tpt-fs:"));
+}
+
+#[test]
+fn quotas_are_set_shown_and_cleared() {
+    let image = TempImage::new("quota");
+    make_image(image.path());
+    let img = path_arg(image.path());
+
+    assert_eq!(stdout(&tpt_fs(&[img, "quota", "show"])).trim(), "no quota");
+    assert!(
+        tpt_fs(&[img, "quota", "set", "--blocks", "10"])
+            .status
+            .success()
+    );
+    let shown = stdout(&tpt_fs(&[img, "quota", "show", "--json"]));
+    assert!(shown.contains("\"limit_blocks\":10"), "{shown}");
+    assert!(shown.contains("\"limit_inodes\":null"), "{shown}");
+
+    assert!(tpt_fs(&[img, "quota", "clear"]).status.success());
+    assert_eq!(
+        stdout(&tpt_fs(&[img, "quota", "show", "--json"])).trim(),
+        "null"
+    );
+}
+
+#[test]
+fn grow_extends_the_image_and_the_filesystem() {
+    let image = TempImage::new("grow");
+    make_image(image.path());
+    let img = path_arg(image.path());
+
+    let out = tpt_fs(&[img, "grow", "4M"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::metadata(image.path()).unwrap().len(), 4 << 20);
+    let vol = Volume::open(FileDevice::open(image.path()).unwrap()).unwrap();
+    assert_eq!(vol.total_blocks(), 4096);
+}
+
+#[test]
+fn usage_reports_blocks_per_subvolume() {
+    let image = TempImage::new("usage");
+    make_image(image.path());
+    let json = stdout(&tpt_fs(&[
+        path_arg(image.path()),
+        "subvolume",
+        "usage",
+        "1",
+        "--json",
+    ]));
+    assert!(
+        json.contains("\"id\":1") && json.contains("\"data_blocks\":0"),
+        "{json}"
+    );
+}
+
+#[test]
+fn bad_commands_exit_one_with_usage() {
+    let image = TempImage::new("bad");
+    make_image(image.path());
+    let out = tpt_fs(&[path_arg(image.path()), "nonsense"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("usage:"));
+    assert_eq!(tpt_fs(&[]).status.code(), Some(1));
+}

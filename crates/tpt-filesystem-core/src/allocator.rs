@@ -66,6 +66,44 @@ impl Allocator {
         Ok(start)
     }
 
+    /// Allocates `count` contiguous blocks from the top of the highest run that fits, and
+    /// returns the first block. Metadata uses this, so that file data (first fit, with hints)
+    /// keeps the low free space, where its runs can stay consecutive.
+    pub fn alloc_high(&mut self, count: u64) -> Result<u64> {
+        debug_assert!(count > 0, "allocation of zero blocks");
+        let (start, len) = self
+            .free
+            .iter()
+            .rev()
+            .find(|&(_, &len)| len >= count)
+            .map(|(&start, &len)| (start, len))
+            .ok_or(Error::NoSpace)?;
+        self.free.remove(&start);
+        if len > count {
+            self.free.insert(start, len - count);
+        }
+        Ok(start + len - count)
+    }
+
+    /// Takes block `block` if it is free, and returns true. Used to extend a run in place,
+    /// so that consecutive writes land on consecutive blocks.
+    pub fn take(&mut self, block: u64) -> bool {
+        let Some((&start, &len)) = self.free.range(..=block).next_back() else {
+            return false;
+        };
+        if block >= start + len {
+            return false;
+        }
+        self.free.remove(&start);
+        if block > start {
+            self.free.insert(start, block - start);
+        }
+        if block + 1 < start + len {
+            self.free.insert(block + 1, start + len - block - 1);
+        }
+        true
+    }
+
     /// Returns `count` blocks starting at `start` to the free pool, merging neighbours.
     ///
     /// Returns [`Error::InvalidFree`] if any of the blocks is already free.

@@ -14,6 +14,7 @@ mount has not been run on a Linux host. Do not store data you cannot lose.
 | `tpt-filesystem-scrub` | Verify every metadata node and data checksum | Replays the intent log if one is pending |
 | `tpt-filesystem-fsck` | Check directories, inodes, link and block counts, extents, checksums, and block accounting | Replays the intent log if one is pending |
 | `tpt-filesystem-bench` | Time sequential and small-file workloads on a scratch image | Uses its own scratch image |
+| `tpt-fs` | Subvolumes, snapshots, quotas and growth | Yes |
 | `tpt-filesystem-fuse` | Mount an image through FUSE (Linux) | Yes |
 
 Run `scrub` and `fsck` on images that are not mounted.
@@ -31,6 +32,21 @@ Flags:
   use a whole block each.
 - `--checksum` is `crc32c` (default) or `sha256`.
 - `--force` overwrites an existing image. Without it, mkfs refuses.
+
+## Manage an image (`tpt-fs`)
+
+```bash
+tpt-fs disk.img subvolume list --json
+tpt-fs disk.img subvolume snapshot nightly
+tpt-fs disk.img subvolume delete 2
+tpt-fs disk.img quota set --blocks 10000 --inodes 5000
+tpt-fs disk.img quota show
+tpt-fs disk.img grow 1G
+```
+
+Subvolume, snapshot and quota commands act on the default subvolume. `grow` extends the image
+file first, then the filesystem. Every change is checkpointed before the command exits. Run
+these on an unmounted image.
 
 ## Check an image
 
@@ -50,9 +66,19 @@ Both exit 0 when clean, 2 when they find damage, and 1 when the image cannot be 
 - a data block with no checksum, or a checksum for an unmapped block;
 - a block referenced more than once, or a device whose blocks in use do not match.
 
+With `--repair`, `fsck` fixes what it can without guessing: it removes dangling entries,
+links orphans into `lost+found` as `inode-<n>`, corrects link and block counts and quota
+counters, and removes stale checksums. It reports, and does not fix, corrupt inodes or
+extents, missing checksums, and damaged data. Damaged data is repaired from a snapshot by the
+library (`Volume::repair_from_snapshots`).
+
+```bash
+tpt-filesystem-fsck --repair disk.img
+```
+
 **Limits of `fsck`:**
 
-- It does not repair. A repair mode is not built.
+- Repair does not rebuild trees or the free-space map.
 - It checks only what is reachable from the root. Damage that reaches nothing and is not in
   the accounting is found only through the block counts.
 - Opening an image replays a pending intent log, which writes to the image.
@@ -98,7 +124,8 @@ block.
 
 ## Known gaps
 
-- No multi-device support, quotas, send/receive, online resize, reflinks, or defragmentation.
-- Compression is not built. Only the block cache exists (4096 blocks by default).
-- Metadata is not repaired.
-- The management CLI (`tpt-fs`) is not built.
+- No multi-device support, send/receive, shrink, reflinks, or defragmentation.
+- Compression is deferred (SPEC B38): one physical block per logical block means compressing a block saves no space. Only the block cache exists (4096 blocks by default).
+- Metadata is not repaired. `fsck --repair` fixes only what has one right answer (SPEC B42).
+- Quotas are per subvolume: user and group quotas are not built.
+- Writes are serialized (`SharedVolume`), not parallel.

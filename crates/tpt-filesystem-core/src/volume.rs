@@ -16,6 +16,7 @@ use crate::error::{Error, Result};
 use crate::extent::{self, Extent};
 use crate::inode::{self, FileType, HEADER_LEN, Inode, ROOT_INODE, S_IFDIR, S_IFLNK, S_IFMT};
 use crate::permissions::{self, Credentials};
+use crate::quota::{self, Quota};
 use crate::store::{BlockStore, tree_id};
 use crate::subvolume::{self, SubvolumeInfo};
 use crate::xattr;
@@ -25,6 +26,9 @@ pub const DEFAULT_SUBVOLUME: u64 = 1;
 
 /// Mode permission bits are masked to this range.
 const PERMISSION_MASK: u32 = 0o7777;
+
+/// Free blocks a write keeps in reserve for its inode update (a few tree nodes).
+const WRITE_RESERVE: u64 = 16;
 
 /// Outcome of [`Volume::repair_from_snapshots`]. Each entry is `(inode, logical block)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -179,7 +183,7 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::AlreadyExists);
         }
 
-        let ino = inode::allocate(&mut self.store, self.subvolume)?;
+        let ino = self.allocate_inode()?;
         let mode = kind.mode_bits() | (permissions & PERMISSION_MASK);
         let mut node = Inode::new(ino, mode, now);
         node.uid = self.cred.uid;
@@ -266,44 +270,104 @@ impl<D: BlockDevice> Volume<D> {
     pub fn write(&mut self, ino: u64, offset: u64, data: &[u8], now: u64) -> Result<usize> {
         let mut node = self.require_file(ino)?;
         self.check(&node, permissions::WRITE)?;
-        let end = offset
+        offset
             .checked_add(data.len() as u64)
             .ok_or(Error::FileTooLarge)?;
         let bs = self.block_size();
 
+        // A failure after some bytes were written ends the write early, and the bytes
+        // written so far are reported, as POSIX write(2) does for a short write.
         let mut written = 0usize;
         while written < data.len() {
             let pos = offset + written as u64;
             let index = pos / bs as u64;
             let in_block = (pos % bs as u64) as usize;
             let n = (bs - in_block).min(data.len() - written);
-
-            let mut block = match extent::lookup(&mut self.store, self.subvolume, ino, index)? {
-                Some(current) if n < bs => self.store.read_data_block(current.physical)?,
-                _ => alloc::vec![0u8; bs],
-            };
-            block[in_block..in_block + n].copy_from_slice(&data[written..written + n]);
-
-            let physical = self.store.alloc_data_block()?;
-            self.store.write_data_block(physical, &block)?;
-            match extent::set(
-                &mut self.store,
-                self.subvolume,
-                ino,
-                index,
-                Extent::single(physical),
-            )? {
-                Some(previous) => self.store.free_data_block(previous.physical)?,
-                None => node.blocks += 1,
+            // Keep room for the inode update below, which may need new tree nodes. When room
+            // runs low, checkpoint first to release superseded blocks, and stop short only if
+            // that is not enough.
+            if self.store.allocator().free_blocks() < WRITE_RESERVE {
+                self.store.commit()?;
+                if written > 0 && self.store.allocator().free_blocks() < WRITE_RESERVE {
+                    break;
+                }
+            }
+            match self.write_block(ino, index, in_block, &data[written..written + n]) {
+                Ok(new_blocks) => node.blocks += new_blocks,
+                Err(_) if written > 0 => break,
+                Err(error) => return Err(error),
             }
             written += n;
         }
 
-        node.size = node.size.max(end);
-        node.mtime = now;
-        node.ctime = now;
-        inode::put(&mut self.store, self.subvolume, &node)?;
+        if written > 0 {
+            node.size = node.size.max(offset + written as u64);
+            node.mtime = now;
+            node.ctime = now;
+            inode::put(&mut self.store, self.subvolume, &node)?;
+        }
         Ok(written)
+    }
+
+    /// Writes `bytes` at `in_block` within logical block `index` of file `ino`, copy-on-write,
+    /// and returns how many new blocks it mapped (0 or 1).
+    fn write_block(&mut self, ino: u64, index: u64, in_block: usize, bytes: &[u8]) -> Result<u64> {
+        let bs = self.block_size();
+        let n = bytes.len();
+        let current = extent::lookup(&mut self.store, self.subvolume, ino, index)?;
+        let mut block = match current {
+            Some(mapped) if n < bs => self.store.read_data_block(mapped.physical)?,
+            _ => alloc::vec![0u8; bs],
+        };
+        block[in_block..in_block + n].copy_from_slice(bytes);
+
+        // Only a new block uses quota. Overwriting a mapped block does not.
+        if current.is_none() {
+            self.quota_check(1, 0)?;
+        }
+        // Prefer the block after the previous file block, so a run of writes stays one extent.
+        let hint = match index.checked_sub(1) {
+            Some(prev) => extent::lookup(&mut self.store, self.subvolume, ino, prev)?
+                .map(|mapped| mapped.physical + 1),
+            None => None,
+        };
+        // Allocation, write and mapping are retried as one unit. A checkpoint releases blocks
+        // that are allocated but not mapped, so a retry must allocate again, not reuse the
+        // block the failed attempt took.
+        let previous = self.retry_on_full(|vol| {
+            let physical = vol.store.alloc_data_block_near(hint)?;
+            vol.store.write_data_block(physical, &block)?;
+            extent::set(
+                &mut vol.store,
+                vol.subvolume,
+                ino,
+                index,
+                Extent::single(physical),
+            )
+        })?;
+        match previous {
+            Some(previous) => {
+                self.retry_on_full(|vol| vol.store.free_data_block(previous.physical))?;
+                Ok(0)
+            }
+            None => {
+                self.quota_adjust(1, 0)?;
+                Ok(1)
+            }
+        }
+    }
+
+    /// Runs `op`, and if it reports no space, checkpoints once and runs it again. The checkpoint
+    /// releases the blocks that copy-on-write superseded since the last one. `op` must fail
+    /// before it changes the tree, which holds for the extent and allocation steps used here.
+    fn retry_on_full<T>(&mut self, mut op: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
+        match op(self) {
+            Err(Error::NoSpace) => {
+                self.store.commit()?;
+                op(self)
+            }
+            result => result,
+        }
     }
 
     /// Repairs damaged data blocks of this subvolume from its snapshots.
@@ -322,13 +386,20 @@ impl<D: BlockDevice> Volume<D> {
             .map(|s| s.id)
             .collect();
 
+        // Every mapped block, as (inode, logical block, physical block). Collected first, so
+        // the repairs below cannot change the list being walked.
         let tree = self.store.get_tree(tree_id::EXTENT, source)?;
-        let items = btree::range(&mut self.store, &tree, 0, Key::MAX)?;
-        for (key, value) in items {
+        let mut blocks = Vec::new();
+        for (key, value) in btree::range(&mut self.store, &tree, 0, Key::MAX)? {
             let ino = (key >> 64) as u64;
-            let index = key as u64;
-            let damaged = Extent::decode(&value)?;
-            if self.store.read_data_block(damaged.physical).is_ok() {
+            let start = key as u64;
+            let run = Extent::decode(&value)?;
+            for offset in 0..run.length {
+                blocks.push((ino, start + offset, run.physical + offset));
+            }
+        }
+        for (ino, index, damaged) in blocks {
+            if self.store.read_data_block(damaged).is_ok() {
                 continue;
             }
 
@@ -354,7 +425,7 @@ impl<D: BlockDevice> Volume<D> {
                         index,
                         Extent::single(physical),
                     )?;
-                    self.store.free_data_block(damaged.physical)?;
+                    self.store.free_data_block(damaged)?;
                     report.repaired.push((ino, index));
                 }
                 None => report.unrepairable.push((ino, index)),
@@ -374,13 +445,12 @@ impl<D: BlockDevice> Volume<D> {
         let bs = self.block_size() as u64;
         if size < node.size {
             let first_dead = size.div_ceil(bs);
-            let dead = extent::from_index(&mut self.store, self.subvolume, ino, first_dead)?;
-            for (index, _) in dead {
-                if let Some(extent) = extent::remove(&mut self.store, self.subvolume, ino, index)? {
-                    self.store.free_data_block(extent.physical)?;
-                    node.blocks -= 1;
-                }
+            let freed = extent::truncate_from(&mut self.store, self.subvolume, ino, first_dead)?;
+            for block in &freed {
+                self.store.free_data_block(*block)?;
             }
+            node.blocks -= freed.len() as u64;
+            self.quota_adjust(-(freed.len() as i64), 0)?;
 
             let in_block = (size % bs) as usize;
             if in_block != 0 {
@@ -453,7 +523,7 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::AlreadyExists);
         }
 
-        let ino = inode::allocate(&mut self.store, self.subvolume)?;
+        let ino = self.allocate_inode()?;
         let mut node = Inode::new(ino, S_IFLNK | 0o777, now);
         node.uid = self.cred.uid;
         node.gid = self.cred.gid;
@@ -672,7 +742,7 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::AlreadyExists);
         }
 
-        let ino = inode::allocate(&mut self.store, self.subvolume)?;
+        let ino = self.allocate_inode()?;
         let mode = kind.mode_bits() | (permissions & PERMISSION_MASK);
         let mut node = Inode::new(ino, mode, now);
         node.uid = self.cred.uid;
@@ -946,25 +1016,28 @@ impl<D: BlockDevice> Volume<D> {
         }
 
         // Extents get their own data blocks, so the snapshot shares nothing with the source.
+        // Each block is copied into the new subvolume's extent tree. Copies are allocated
+        // consecutively where possible, so the copy's runs have the same shape as the source's.
         let from = self.store.get_tree(tree_id::EXTENT, source)?;
-        let items = btree::range(&mut self.store, &from, 0, Key::MAX)?;
-        let mut to = Tree::empty(u64::from(tree_id::EXTENT));
-        for (key, value) in items {
-            let extent = Extent::decode(&value)?;
-            if extent.length != 1 {
-                return Err(Error::Unsupported);
+        let mut blocks = Vec::new();
+        for (key, value) in btree::range(&mut self.store, &from, 0, Key::MAX)? {
+            let run = Extent::decode(&value)?;
+            for offset in 0..run.length {
+                blocks.push((
+                    (key >> 64) as u64,
+                    key as u64 + offset,
+                    run.physical + offset,
+                ));
             }
-            let block = self.store.read_data_block(extent.physical)?;
-            let physical = self.store.alloc_data_block()?;
-            self.store.write_data_block(physical, &block)?;
-            btree::insert(
-                &mut self.store,
-                &mut to,
-                key,
-                &Extent::single(physical).encode(),
-            )?;
         }
-        self.store.put_tree(tree_id::EXTENT, id, &to)?;
+        let mut hint = None;
+        for (ino, index, source_block) in blocks {
+            let block = self.store.read_data_block(source_block)?;
+            let physical = self.store.alloc_data_block_near(hint)?;
+            self.store.write_data_block(physical, &block)?;
+            extent::set(&mut self.store, id, ino, index, Extent::single(physical))?;
+            hint = Some(physical + 1);
+        }
 
         subvolume::create(
             &mut self.store,
@@ -997,6 +1070,7 @@ impl<D: BlockDevice> Volume<D> {
                 self.store.free_data_block(block)?;
             }
         }
+        quota::remove(&mut self.store, id)?;
         for tree in [
             tree_id::EXTENT,
             tree_id::INODE,
@@ -1007,6 +1081,44 @@ impl<D: BlockDevice> Volume<D> {
                 .put_tree(tree, id, &Tree::empty(u64::from(tree)))?;
         }
         subvolume::remove(&mut self.store, id)
+    }
+
+    /// Sets a quota on the mounted subvolume: at most `limit_blocks` data blocks and
+    /// `limit_inodes` inodes. `None` leaves that limit unlimited. The current usage is counted
+    /// now, so this also turns the quota on. Only root may set quotas.
+    pub fn set_quota(
+        &mut self,
+        limit_blocks: Option<u64>,
+        limit_inodes: Option<u64>,
+    ) -> Result<()> {
+        if self.cred.uid != 0 {
+            return Err(Error::PermissionDenied);
+        }
+        let used_blocks = self.subvolume_usage(self.subvolume)?.data_blocks;
+        let used_inodes = quota::count_inodes(&mut self.store, self.subvolume)?;
+        quota::put(
+            &mut self.store,
+            self.subvolume,
+            &Quota {
+                limit_blocks: limit_blocks.unwrap_or(quota::UNLIMITED),
+                limit_inodes: limit_inodes.unwrap_or(quota::UNLIMITED),
+                used_blocks,
+                used_inodes,
+            },
+        )
+    }
+
+    /// The quota of the mounted subvolume, if it has one.
+    pub fn quota(&mut self) -> Result<Option<Quota>> {
+        quota::get(&mut self.store, self.subvolume)
+    }
+
+    /// Removes the quota of the mounted subvolume. Only root may do this.
+    pub fn clear_quota(&mut self) -> Result<()> {
+        if self.cred.uid != 0 {
+            return Err(Error::PermissionDenied);
+        }
+        quota::remove(&mut self.store, self.subvolume)
     }
 
     /// Counts the blocks that subvolume `id` holds: its tree nodes and its data blocks.
@@ -1035,6 +1147,16 @@ impl<D: BlockDevice> Volume<D> {
         Ok(usage)
     }
 
+    /// Grows the filesystem to `total_blocks` blocks. The device must already be that large:
+    /// extend the image first. Call [`Volume::commit`] to make the new size durable. Only root
+    /// may do this. See [`BlockStore::grow`].
+    pub fn grow(&mut self, total_blocks: u64) -> Result<()> {
+        if self.cred.uid != 0 {
+            return Err(Error::PermissionDenied);
+        }
+        self.store.grow(total_blocks)
+    }
+
     /// Number of free blocks on the device.
     pub fn free_blocks(&self) -> u64 {
         self.store.allocator().free_blocks()
@@ -1055,6 +1177,12 @@ impl<D: BlockDevice> Volume<D> {
     /// Runs the consistency checker over every subvolume (see [`crate::fsck`]). Read only.
     pub fn fsck(&mut self) -> Result<crate::fsck::FsckReport> {
         crate::fsck::check(&mut self.store)
+    }
+
+    /// Repairs what can be repaired without guessing, and checkpoints the result. See
+    /// [`crate::fsck::repair`] for what is fixed and what is left.
+    pub fn fsck_repair(&mut self, now: u64) -> Result<crate::fsck::RepairSummary> {
+        crate::fsck::repair(&mut self.store, now)
     }
 
     /// Consumes the volume and returns the device, for example to remount it.
@@ -1109,9 +1237,47 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Frees everything an inode owns (data blocks, extended attributes) and removes it.
     fn release_inode(&mut self, ino: u64) -> Result<()> {
+        let blocks =
+            inode::get(&mut self.store, self.subvolume, ino)?.map_or(0, |node| node.blocks);
         extent::free_file(&mut self.store, self.subvolume, ino)?;
         xattr::remove_all(&mut self.store, self.subvolume, ino)?;
-        inode::delete(&mut self.store, self.subvolume, ino)
+        inode::delete(&mut self.store, self.subvolume, ino)?;
+        self.quota_adjust(-(blocks as i64), -1)
+    }
+
+    /// Allocates an inode number, counting it against the quota first.
+    fn allocate_inode(&mut self) -> Result<u64> {
+        self.quota_check(0, 1)?;
+        let ino = inode::allocate(&mut self.store, self.subvolume)?;
+        self.quota_adjust(0, 1)?;
+        Ok(ino)
+    }
+
+    /// Fails with [`Error::QuotaExceeded`] if the mounted subvolume has no room for `blocks`
+    /// more data blocks and `inodes` more inodes. Records nothing. Without a quota, always
+    /// succeeds.
+    fn quota_check(&mut self, blocks: u64, inodes: u64) -> Result<()> {
+        let Some(quota) = quota::get(&mut self.store, self.subvolume)? else {
+            return Ok(());
+        };
+        let blocks_fit = quota.limit_blocks.saturating_sub(quota.used_blocks) >= blocks;
+        let inodes_fit = quota.limit_inodes.saturating_sub(quota.used_inodes) >= inodes;
+        if blocks_fit && inodes_fit {
+            Ok(())
+        } else {
+            Err(Error::QuotaExceeded)
+        }
+    }
+
+    /// Records that the mounted subvolume gained (positive) or lost (negative) data blocks and
+    /// inodes. Without a quota, does nothing.
+    fn quota_adjust(&mut self, blocks: i64, inodes: i64) -> Result<()> {
+        let Some(mut quota) = quota::get(&mut self.store, self.subvolume)? else {
+            return Ok(());
+        };
+        quota.used_blocks = quota.used_blocks.saturating_add_signed(blocks);
+        quota.used_inodes = quota.used_inodes.saturating_add_signed(inodes);
+        quota::put(&mut self.store, self.subvolume, &quota)
     }
 
     /// Only the owner or root may change an inode's metadata.

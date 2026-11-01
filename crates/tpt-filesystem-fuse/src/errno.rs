@@ -40,6 +40,8 @@ pub const ENOSYS: i32 = 38;
 pub const ENOTEMPTY: i32 = 39;
 /// No data available (an extended attribute is not set).
 pub const ENODATA: i32 = 61;
+/// Quota exceeded.
+pub const EDQUOT: i32 = 122;
 
 /// Returns the errno for a core error.
 pub fn of(error: Error) -> i32 {
@@ -55,6 +57,7 @@ pub fn of(error: Error) -> i32 {
         Error::Unsupported => ENOSYS,
         Error::ReadOnly => EROFS,
         Error::NoSpace | Error::LogFull => ENOSPC,
+        Error::QuotaExceeded => EDQUOT,
         Error::FileTooLarge => EFBIG,
         Error::ValueTooLarge => E2BIG,
         // Corruption and device failures are reported as I/O errors.

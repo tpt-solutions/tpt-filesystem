@@ -7,6 +7,8 @@ members = [
     "crates/tpt-filesystem-scrub",
     "crates/tpt-filesystem-fsck",
     "crates/tpt-filesystem-bench",
+    "crates/tpt-filesystem-proofs",
+    "crates/tpt-fs",
     "crates/tpt-filesystem-fuse",
 ]
 

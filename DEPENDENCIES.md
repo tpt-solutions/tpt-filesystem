@@ -56,3 +56,5 @@ Removed from the plan: `zerocopy` and `bytemuck` (SPEC Appendix B8), and `sha2` 
 |---|---|---|
 | 2026-11-01 | Initial audit file created; no dependencies yet | TPT Solutions |
 | 2026-11-01 | Added `sha2` 0.10.9 (optional, `sha256` feature) and its transitive tree. Verified SPDX from `cargo metadata`, checked each crate's license file, `cargo deny check licenses` passes | TPT Solutions |
+| 2026-11-01 | Added tpt-proof as a git dependency, pinned to commit `7476fbf` at https://github.com/tpt-solutions/tpt-proof (work in progress). Only `tpt-proof-kernel` and `tpt-proof-contract` are used; both have no dependencies. The `tpt-proof` facade is not used because it pulls in `syn` and `unicode-ident` (AND Unicode-3.0), which the MIT-only policy rejects. `deny.toml` allows this one git source. Verified by `cargo deny check` | TPT Solutions |
+| 2026-11-01 | Considered `lz4_flex` 0.14.0 (MIT, no dependencies with default features off) for compression. Not added: compression is deferred (SPEC B38). Recorded so the choice is not lost | TPT Solutions |

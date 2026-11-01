@@ -7,7 +7,7 @@ Tick items as you go (`- [x]`). Decisions already made: dual license; deps must 
 Status key: `[x]` done · `[ ]` open · *(publishing)* excluded from this pass · *(blocked: …)* waiting on a named input
 
 ## Open questions / blockers
-- [ ] tpt-proof git URL, branch/tag, and minimum version
+- [x] tpt-proof git URL, branch/tag, and minimum version — `https://github.com/tpt-solutions/tpt-proof`, pinned to commit `7476fbf` (work in progress; the pin is bumped deliberately). Only the kernel and contract crates are used, because the facade pulls in `syn` and `unicode-ident` (AND Unicode-3.0), which the MIT-only policy rejects (see `deny.toml`)
 - [ ] GitHub org/repo name and visibility *(publishing)*
 - [ ] Minimum supported Rust version (MSRV); edition 2024 is set, `rust-version` is not
 - [ ] Confirm `zstd` crate / bundled libzstd licensing is acceptable (BSD elected)
@@ -33,8 +33,8 @@ Status key: `[x]` done · `[ ]` open · *(publishing)* excluded from this pass �
 - [x] CI: build + test matrix (Linux, macOS, Windows) — written; not yet run on GitHub
 - [x] CI: `cargo fmt --check`, `cargo clippy -D warnings` — written; passes locally
 - [x] CI: `cargo deny check licenses` (`.github/workflows/license-check.yml`) — passes locally
-- [ ] CI: tpt-proof verification job *(blocked: needs tpt-proof git URL)*
-- [ ] Add tpt-proof as git dependency; smoke-test a trivial proof *(blocked: needs tpt-proof git URL)*
+- [x] CI: tpt-proof verification job — the `proofs` job in `.github/workflows/ci.yml` installs z3 and runs `tpt-filesystem-proofs`; the build matrix excludes that crate
+- [x] Add tpt-proof as git dependency; smoke-test a trivial proof — `crates/tpt-filesystem-proofs` depends on the pinned kernel and contract crates; a kernel-checked identity proof with no axioms (`tests/kernel.rs`)
 - [x] Issue/PR templates (`.github/ISSUE_TEMPLATE/`, `.github/PULL_REQUEST_TEMPLATE.md`)
 - [ ] Branch protection *(publishing)*
 - [x] Quarterly dependency re-audit (cron schedule in `license-check.yml`)
@@ -56,7 +56,7 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 
 ## Phase 1 – Core foundation (`tpt-filesystem-core`, `tpt-filesystem-mkfs`)
 - [x] Crate skeleton: `tpt-filesystem-core`, `#![cfg_attr(not(feature = "std"), no_std)]`, `std` feature
-- [ ] Remaining feature flags (`sha256`, `lz4`, `zstd`) — add with their implementations
+- [~] Remaining feature flags (`sha256`, `lz4`, `zstd`) — `sha256` is done. `lz4` and `zstd` are deferred with the compression decision (SPEC B38)
 - [x] `error.rs` error types
 - [~] `layout.rs` on-disk field accessors (explicit little-endian, no transmute, SPEC Appendix B7), size/offset unit tests — done for superblock, B-tree node header, intent-log magic; inode, directory entry, extent, and log entry layouts still to add
 - [x] `block.rs` `BlockDevice` trait; file-backed (`FileDevice`) and in-memory (`MemDevice`) implementations
@@ -73,7 +73,7 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [x] `volume.rs` subvolume API: `create_root`, `create`, `lookup`, `readdir`, `getattr`, `unlink`, `rmdir`, `sync`, `commit`. Covers duplicate, type, and name errors; empty-directory rule; inode numbers persisting across remount; large directories (200 entries) across splits
 - [x] `extent.rs` file-to-block mapping: per-subvolume extent tree keyed `(inode, block)`; `Volume::write` (copy-on-write, read-modify-write for partial blocks) and `Volume::read` (holes read as zeros, stops at EOF); unlink frees data blocks. Tests cover block-boundary I/O, partial overwrite, sparse reads, data surviving sync and remount without being overwritten, and no leaks across rewrite cycles
 - [x] Truncate (`Volume::truncate`): shrinking frees the blocks past the new end and zeroes the tail of the partial block; growing makes a hole. Used by FUSE setattr. 6 tests in `tests/truncate.rs`
-- [ ] Extent coalescing (one block per extent now)
+- [x] Extent coalescing — an extent item covers a run of consecutive blocks. Writes ask the allocator for the block after the previous one, and metadata is placed at the top of free space so the low space stays consecutive (SPEC B36). Tests in `tests/coalesce.rs`: a 20-block write is one item; a rewrite splits and remerges; truncation keeps the head; snapshots and repair handle runs
 - [ ] Timestamp policy beyond caller-supplied `now` (hard links, symlinks, rename, and xattrs are done, see Phase 2)
 - [~] `mkfs`: format device/image, create empty trees, root directory — `mkfs.rs` `format()` creates the superblock and empty intent log; the root directory is created by `Volume::create_root` (not by `format`); `tpt-filesystem-mkfs` binary (`crates/tpt-filesystem-mkfs`) formats an image with a root directory; refuses to overwrite without `--force`; sizes take K/M/G suffixes. Its randomness is the process hash seed, not an OS CSPRNG (see the `random_array` doc comment)
 - [x] Block-size configurability (512 B – 64 KiB) tested — 512 in store tests, 1 KiB to 64 KiB remount in `tests/loopback.rs`
@@ -82,7 +82,7 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [x] Tests: `tests/corruption.rs` — one damaged superblock copy is tolerated; both copies damaged is `NoValidSuperblock`; a damaged root-tree node fails mount; truncated devices fail; every sampled single-byte flip mounts or errors without panicking.
 - [ ] Proofs: `proofs/btree.rs` (balance), `proofs/cow.rs` (atomicity), `proofs/checksum.rs` *(blocked: needs tpt-proof)*
 - [ ] Layer 1 refined types for block indices/sizes/state machine *(blocked: needs tpt-proof)*
-- [ ] Layer 2 contracts on btree/allocator/checksum functions *(blocked: needs tpt-proof)*
+- [~] Layer 2 contracts — four verification conditions are discharged by z3 and reported as `unsat` (not kernel-checked): allocator split and free merge, the extent acceptance rule, and the first data block (`crates/tpt-filesystem-proofs`). Conformance tests check the real allocator and extent decoder. **Not done:** conditions on the B-tree and checksum code, and an automatic link from a condition to the code (tpt-proof does not translate MIR yet)
 - [ ] Layer 4 runtime assertions in debug builds
 - [ ] Bounds-safety review; `#![forbid(unsafe_code)]` where possible, audit remaining `unsafe` (workspace currently `unsafe_code = "deny"`)
 
@@ -102,7 +102,7 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [ ] Mount options, unmount handling, `fsync` → intent log
 - [ ] POSIX conformance suite (pjdfstest / fstest) on Linux
 - [ ] Real-workload testing (build a kernel, git, database, VM images)
-- [ ] Tests: `tests/concurrent.rs`
+- [~] Tests: `tests/concurrent.rs` — `SharedVolume` (in `shared.rs`) serializes operations from several threads; a threaded test creates, writes, reads and removes files and checks the result. **Not done:** actual parallelism (the store has one writer)
 - [ ] Fine-grained per-node locking + lock hierarchy
 - [ ] Deadlock prevention (ordering, timeouts, detection)
 - [ ] Snapshot-isolation transactions
@@ -118,12 +118,13 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [~] `tpt-filesystem-scrub` tool — done: `scrub::scrub` walks every reachable tree node and reads every mapped data block through its checksum, collecting all failures; `Volume::scrub` exposes it; the `crates/tpt-filesystem-scrub` command exits 0/2/1 and prints each damaged block. Tests: clean image, damaged data reported with the scrub continuing, CLI exit codes. **Not done:** the background daemon and I/O priority; scrub status is not yet written to the superblock; metadata corruption that appears after mount is not tested (the test device cannot change under a mounted volume)
 - [~] Self-healing from snapshots — done for data (SPEC B32): `Volume::repair_from_snapshots` rewrites a damaged block from the first snapshot copy that verifies, and reports blocks with no good copy. 4 tests in `tests/repair.rs`, including damage in both copies. **Not done:** mirror redundancy (no multi-device support yet), metadata repair, repair logging to the superblock or a log file, and repair from the scrub command
 - [~] `tpt-filesystem-fsck`: checker done as `fsck.rs` in core (`Volume::fsck`) and the `crates/tpt-filesystem-fsck` command (exit 0/2/1). Checks: root present, inodes decode, every entry names an inode, orphans, link counts (directories 2 + subdirectories), block counts, extent blocks in use and mapped once, checksums present and not stale, every block referenced once, and block accounting. 7 library tests in `tests/fsck.rs` (damage made through the store) and 3 CLI tests. **Not done:** superblock A/B status and the intent log in the checker
-- [ ] fsck `repair.rs` (rebuild trees, `/lost+found`, clear extents, fix link counts, rebuild free-space tree)
-- [~] fsck read-only default — the checker never writes, but `open` replays a pending intent log, which does write (same as scrub). **Not done:** the explicit repair flag and repair log
+- [~] fsck repair — `fsck::repair` (`Volume::fsck_repair`, `tpt-filesystem-fsck --repair`) removes dangling entries, links orphans into `lost+found` as `inode-<n>`, corrects link and block counts, removes stale checksums, and fixes quota counters. It checkpoints and checks again (SPEC B42). Tests in `tests/fsck_repair.rs` and the CLI. **Not done:** rebuilding trees, rebuilding the free-space map, and repairing corrupt inodes or extents (reported, not fixed)
+- [x] fsck read-only default — without `--repair` the command changes nothing, except that `open` replays a pending intent log, which does write (same as scrub)
+- [ ] Repair log (a record of each change in the image or a log file)
 - [x] Intent log corruption handling — a damaged log header is discarded at mount, a damaged commit record discards its transaction, and no damaged log fails the mount (tests in `store.rs` and `tests/corruption.rs`)
 
 ## Phase 4 – Performance (`tpt-filesystem-bench`)
-- [ ] `compression.rs` LZ4 and Zstd; per-file / per-subvolume / per-block
+- [ ] `compression.rs` LZ4 and Zstd; per-file / per-subvolume / per-block — **deferred** (SPEC B38). Compressing one block inside its own physical block saves no space here, because each logical block takes one physical block. A useful version needs sub-block packing or run compression, which is a design step of its own. `lz4_flex` 0.14 (MIT, no dependencies with default features off) is the chosen crate; zstd is deferred until its C library is reviewed
 - [~] `cache.rs` block cache with LRU eviction — done: caches node and data blocks by number, 4096 blocks by default (`BlockStore::set_cache_capacity`, `cache_stats`); every store write drops the cached copy first (test: repeated reads hit, a rewrite is seen). **Not done:** a byte-sized default (256 MiB in the spec), and the cache is not yet tuned or measured against a workload
 - [ ] Extent cache (per-inode, 64 entries default)
 - [ ] Page cache coherency and invalidation on commit
@@ -137,14 +138,14 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 ## Phase 5 – Advanced features (`tpt-filesystem-manage`)
 - [ ] Multi-device pooling: linear, striped, mirrored, RAID-like
 - [ ] Device add/remove/replace/list; failure handling
-- [ ] Quota tree; user/group/subvolume quotas; enforce at allocation
-- [ ] `tpt-fs quota enable/set/query/report`
+- [~] Quota tree; subvolume quotas — done: a quota record per subvolume in the quota tree, limiting data blocks and inodes, enforced when blocks and inodes are added and released when they are removed. Turning a quota on counts current usage. Only root sets quotas. `fsck` checks the counters, and repair fixes them (SPEC B37). Tests in `tests/quota.rs`. **Not done:** user and group quotas, and quota for tree nodes
+- [~] `tpt-fs quota show/set/clear` — done in `crates/tpt-fs` (JSON with `--json`). **Not done:** `enable`, `query` and `report` as separate verbs, and per-user reports
 - [ ] Send/receive (full + incremental)
-- [ ] Online grow; offline shrink
+- [~] Online grow; offline shrink — grow is done (`Volume::grow`, `tpt-fs IMAGE grow SIZE`): the device must be large enough, the new blocks are free after a commit, and the new space takes data (tests in `tests/grow.rs`). **Not done:** shrink
 - [ ] Reflinks (shared extents)
 - [ ] Defrag tool
-- [ ] `tpt-fs` management CLI unification (snapshot/subvolume/device/quota)
-- [ ] JSON output for tooling
+- [~] `tpt-fs` management CLI unification (snapshot/subvolume/device/quota) — `crates/tpt-fs` covers subvolume list, snapshot, delete and usage, quota show, set and clear, and grow. **Not done:** device commands (no multi-device yet), and `fsck` and `scrub` are still separate commands
+- [~] JSON output for tooling — `tpt-fs` writes JSON with `--json` for subvolume list and usage, and quota show
 
 ## Phase 6 – Linux kernel module (separate repo `tpt-filesystem-linux`, GPLv2)
 - [ ] Create repository; GPLv2 license; clear notice that the core is MIT OR Apache-2.0 *(publishing)*
