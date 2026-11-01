@@ -271,9 +271,9 @@ impl<D: BlockDevice> Server<D> {
     fn setattr(&mut self, ino: u64, body: &[u8], now: u64) -> Res {
         let valid = arg_u32(body, 0)?;
         let node = core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?;
-        if valid & setattr::SIZE != 0 && arg_u64(body, 16)? != node.size {
-            // Truncation is not implemented in the core yet.
-            return Err(errno::ENOSYS);
+        if valid & setattr::SIZE != 0 {
+            let size = arg_u64(body, 16)?;
+            core(self.vol.truncate(ino, size, now))?;
         }
         if valid & setattr::MODE != 0 {
             let mode = arg_u32(body, 68)?;
@@ -674,14 +674,36 @@ mod tests {
         assert_eq!(err, 0);
         assert_eq!(attr_mode(&out), S_IFREG | 0o600);
 
-        // Changing the size is refused until truncation exists.
+        // A size change truncates the file.
+        call(
+            &mut s,
+            request(op::WRITE, file, ROOT_CALLER, &write_body(0, b"0123456789")),
+        );
         let mut resize = alloc::vec![0u8; 88];
         put_u32(&mut resize, 0, setattr::SIZE);
-        put_u64(&mut resize, 16, 10);
+        put_u64(&mut resize, 16, 4);
+        let (err, out) = call(&mut s, request(op::SETATTR, file, ROOT_CALLER, &resize));
+        assert_eq!(err, 0);
         assert_eq!(
-            call(&mut s, request(op::SETATTR, file, ROOT_CALLER, &resize)).0,
-            -errno::ENOSYS
+            get_u64(&out, 16 + 8),
+            4,
+            "the attributes report the new size"
         );
+
+        let mut read = alloc::vec![0u8; 40];
+        put_u32(&mut read, 16, 100);
+        let (err, data) = call(&mut s, request(op::READ, file, ROOT_CALLER, &read));
+        assert_eq!(err, 0);
+        assert_eq!(data, b"0123");
+    }
+
+    /// Body for WRITE: the offset, then the data after the 40-byte header.
+    fn write_body(offset: u64, data: &[u8]) -> Vec<u8> {
+        let mut body = alloc::vec![0u8; 40];
+        put_u64(&mut body, 8, offset);
+        put_u32(&mut body, 16, data.len() as u32);
+        body.extend_from_slice(data);
+        body
     }
 
     #[test]

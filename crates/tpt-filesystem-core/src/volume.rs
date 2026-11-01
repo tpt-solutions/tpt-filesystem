@@ -262,6 +262,51 @@ impl<D: BlockDevice> Volume<D> {
         Ok(written)
     }
 
+    /// Sets the size of regular file `ino`. Only a writer may do this.
+    ///
+    /// Shrinking frees the blocks wholly past the new end, and zeroes the tail of the block
+    /// the new end falls inside, so a later extension reads zeros there. Growing only changes
+    /// the size: the new range is a hole, and holes read as zeros.
+    pub fn truncate(&mut self, ino: u64, size: u64, now: u64) -> Result<()> {
+        let mut node = self.require_file(ino)?;
+        self.check(&node, permissions::WRITE)?;
+        let bs = self.block_size() as u64;
+        if size < node.size {
+            let first_dead = size.div_ceil(bs);
+            let dead = extent::from_index(&mut self.store, self.subvolume, ino, first_dead)?;
+            for (index, _) in dead {
+                if let Some(extent) = extent::remove(&mut self.store, self.subvolume, ino, index)? {
+                    self.store.free_data_block(extent.physical)?;
+                    node.blocks -= 1;
+                }
+            }
+
+            let in_block = (size % bs) as usize;
+            if in_block != 0 {
+                let index = size / bs;
+                if let Some(current) = extent::lookup(&mut self.store, self.subvolume, ino, index)?
+                {
+                    let mut block = self.store.read_data_block(current.physical)?;
+                    block[in_block..].fill(0);
+                    let physical = self.store.alloc_data_block()?;
+                    self.store.write_data_block(physical, &block)?;
+                    extent::set(
+                        &mut self.store,
+                        self.subvolume,
+                        ino,
+                        index,
+                        Extent::single(physical),
+                    )?;
+                    self.store.free_data_block(current.physical)?;
+                }
+            }
+        }
+        node.size = size;
+        node.mtime = now;
+        node.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &node)
+    }
+
     /// Reads up to `len` bytes from file `ino` starting at `offset`.
     ///
     /// Returns fewer bytes at end of file. Holes read as zeros.

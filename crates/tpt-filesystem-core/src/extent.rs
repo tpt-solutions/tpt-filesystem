@@ -7,6 +7,8 @@
 //! goes to a freshly allocated block (copy-on-write). Coalescing into longer extents
 //! is a later step.
 
+use alloc::vec::Vec;
+
 use crate::block::BlockDevice;
 use crate::btree::{self, Key};
 use crate::error::{Error, Result};
@@ -74,6 +76,41 @@ pub fn lookup<D: BlockDevice>(
         None => Ok(None),
         Some(bytes) => Extent::decode(&bytes).map(Some),
     }
+}
+
+/// Returns every mapping of inode `ino` at logical block `first` or later, in order.
+pub fn from_index<D: BlockDevice>(
+    store: &mut BlockStore<D>,
+    subvol: u64,
+    ino: u64,
+    first: u64,
+) -> Result<Vec<(u64, Extent)>> {
+    let tree = store.get_tree(tree_id::EXTENT, subvol)?;
+    let items = btree::range(store, &tree, key(ino, first), key(ino, u64::MAX))?;
+    let mut out = Vec::with_capacity(items.len());
+    for (item_key, bytes) in items {
+        let index = item_key as u64;
+        out.push((index, Extent::decode(&bytes)?));
+    }
+    Ok(out)
+}
+
+/// Removes the mapping of logical block `index` of inode `ino` and returns it, if any.
+/// The caller frees the blocks.
+pub fn remove<D: BlockDevice>(
+    store: &mut BlockStore<D>,
+    subvol: u64,
+    ino: u64,
+    index: u64,
+) -> Result<Option<Extent>> {
+    let mut tree = store.get_tree(tree_id::EXTENT, subvol)?;
+    let Some(bytes) = btree::get(store, &tree, key(ino, index))? else {
+        return Ok(None);
+    };
+    let extent = Extent::decode(&bytes)?;
+    btree::delete(store, &mut tree, key(ino, index))?;
+    store.put_tree(tree_id::EXTENT, subvol, &tree)?;
+    Ok(Some(extent))
 }
 
 /// Maps logical block `index` of inode `ino` to `extent`, and returns the previous
