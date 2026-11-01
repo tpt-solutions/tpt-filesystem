@@ -16,6 +16,14 @@ use crate::permissions::Credentials;
 /// Extended attribute that holds the access ACL.
 pub const ACCESS_XATTR: &str = "system.posix_acl_access";
 
+/// Extended attribute that holds a directory's default ACL, which new children inherit.
+pub const DEFAULT_XATTR: &str = "system.posix_acl_default";
+
+/// Returns true for attribute names that only the ACL functions may change.
+pub fn is_reserved(name: &str) -> bool {
+    name == ACCESS_XATTR || name == DEFAULT_XATTR
+}
+
 /// Entry for the file's owner.
 pub const USER_OBJ: u16 = 0x01;
 /// Entry for a named user.

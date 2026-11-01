@@ -136,7 +136,14 @@ impl<D: BlockDevice> Volume<D> {
         let mut node = Inode::new(ino, mode, now);
         node.uid = self.cred.uid;
         node.gid = self.cred.gid;
+        let inherited = self.default_acl(parent)?;
+        if let Some(entries) = &inherited {
+            node.mode = (node.mode & S_IFMT) | acl::mode_bits(entries);
+        }
         inode::put(&mut self.store, self.subvolume, &node)?;
+        if let Some(entries) = &inherited {
+            self.store_acl(ino, entries, kind == FileType::Directory)?;
+        }
         directory::add(
             &mut self.store,
             self.subvolume,
@@ -368,7 +375,7 @@ impl<D: BlockDevice> Volume<D> {
     pub fn setxattr(&mut self, ino: u64, name: &str, value: &[u8], now: u64) -> Result<()> {
         let mut node = self.existing(ino)?;
         self.check_owner(&node)?;
-        if name == acl::ACCESS_XATTR {
+        if acl::is_reserved(name) {
             // The ACL has its own validated path; see set_acl.
             return Err(Error::InvalidArgument);
         }
@@ -397,7 +404,7 @@ impl<D: BlockDevice> Volume<D> {
     pub fn removexattr(&mut self, ino: u64, name: &str, now: u64) -> Result<()> {
         let mut node = self.existing(ino)?;
         self.check_owner(&node)?;
-        if name == acl::ACCESS_XATTR {
+        if acl::is_reserved(name) {
             return Err(Error::InvalidArgument);
         }
         if !xattr::remove(&mut self.store, self.subvolume, ino, name)? {
@@ -435,6 +442,45 @@ impl<D: BlockDevice> Volume<D> {
             None => Ok(None),
             Some(bytes) => acl::decode(&bytes).map(Some),
         }
+    }
+
+    /// Replaces the default ACL of directory `dir`. New files and directories created in it
+    /// inherit it. Only the owner or root may do this.
+    pub fn set_default_acl(&mut self, dir: u64, entries: &[Entry], now: u64) -> Result<()> {
+        let mut node = self.existing(dir)?;
+        self.check_owner(&node)?;
+        if !node.is_dir() {
+            return Err(Error::NotADirectory);
+        }
+        acl::validate(entries)?;
+        xattr::set(
+            &mut self.store,
+            self.subvolume,
+            dir,
+            acl::DEFAULT_XATTR,
+            &acl::encode(entries),
+        )?;
+        node.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &node)
+    }
+
+    /// Returns the default ACL of directory `dir`, or `None` if it has none.
+    pub fn get_default_acl(&mut self, dir: u64) -> Result<Option<Vec<Entry>>> {
+        let node = self.existing(dir)?;
+        self.check(&node, permissions::READ)?;
+        match xattr::get(&mut self.store, self.subvolume, dir, acl::DEFAULT_XATTR)? {
+            None => Ok(None),
+            Some(bytes) => acl::decode(&bytes).map(Some),
+        }
+    }
+
+    /// Removes the default ACL of directory `dir`. Only the owner or root may do this.
+    pub fn clear_default_acl(&mut self, dir: u64, now: u64) -> Result<()> {
+        let mut node = self.existing(dir)?;
+        self.check_owner(&node)?;
+        xattr::remove(&mut self.store, self.subvolume, dir, acl::DEFAULT_XATTR)?;
+        node.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &node)
     }
 
     /// Removes the access ACL of `ino`. The mode bits stay as they are. Only the owner or
@@ -645,6 +691,36 @@ impl<D: BlockDevice> Volume<D> {
         } else {
             Err(Error::PermissionDenied)
         }
+    }
+
+    /// The default ACL of `dir`, which a new child inherits.
+    fn default_acl(&mut self, dir: u64) -> Result<Option<Vec<Entry>>> {
+        match xattr::get(&mut self.store, self.subvolume, dir, acl::DEFAULT_XATTR)? {
+            None => Ok(None),
+            Some(bytes) => acl::decode(&bytes).map(Some),
+        }
+    }
+
+    /// Gives a new inode its inherited access ACL, and its default ACL if it is a directory.
+    fn store_acl(&mut self, ino: u64, entries: &[Entry], is_dir: bool) -> Result<()> {
+        let bytes = acl::encode(entries);
+        xattr::set(
+            &mut self.store,
+            self.subvolume,
+            ino,
+            acl::ACCESS_XATTR,
+            &bytes,
+        )?;
+        if is_dir {
+            xattr::set(
+                &mut self.store,
+                self.subvolume,
+                ino,
+                acl::DEFAULT_XATTR,
+                &bytes,
+            )?;
+        }
+        Ok(())
     }
 
     fn existing(&mut self, ino: u64) -> Result<Inode> {
