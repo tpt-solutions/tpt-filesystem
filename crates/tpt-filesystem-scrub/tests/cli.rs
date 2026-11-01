@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! End-to-end checks of the `tpt-filesystem-scrub` command.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use tpt_filesystem_core::block::{BlockDevice, FileDevice};
+use tpt_filesystem_core::extent;
+use tpt_filesystem_core::inode::{FileType, ROOT_INODE};
+use tpt_filesystem_core::mkfs::{FormatOptions, format};
+use tpt_filesystem_core::store::BlockStore;
+use tpt_filesystem_core::volume::Volume;
+
+/// A temporary image, removed when dropped.
+struct TempImage(PathBuf);
+
+impl TempImage {
+    fn new(name: &str) -> Self {
+        let file = format!("tpt-scrub-{name}-{}.img", std::process::id());
+        Self(std::env::temp_dir().join(file))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempImage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Writes an image with one 10 KiB file, and returns the physical block of its first block.
+fn make_image(path: &Path) -> u64 {
+    let mut dev = FileDevice::create(path, 1 << 20).unwrap();
+    format(
+        &mut dev,
+        &FormatOptions {
+            block_size: 1024,
+            uuid: [1; 16],
+            dir_hash_key: [2; 16],
+            creation_time: 0,
+            log_blocks: 16,
+        },
+    )
+    .unwrap();
+    let mut vol = Volume::open(dev).unwrap();
+    vol.create_root(0).unwrap();
+    let file = vol
+        .create(ROOT_INODE, "data", FileType::Regular, 0o644, 0)
+        .unwrap();
+    vol.write(file, 0, &[0x77; 10 * 1024], 0).unwrap();
+    vol.commit().unwrap();
+    let mut store = BlockStore::open(vol.into_device()).unwrap();
+    extent::lookup(&mut store, 1, file, 0)
+        .unwrap()
+        .unwrap()
+        .physical
+}
+
+fn scrub(path: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tpt-filesystem-scrub"))
+        .arg(path)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn clean_image_exits_zero() {
+    let image = TempImage::new("clean");
+    make_image(image.path());
+    let out = scrub(image.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("no errors"));
+}
+
+#[test]
+fn damaged_image_exits_two_and_names_the_block() {
+    let image = TempImage::new("damaged");
+    let physical = make_image(image.path());
+
+    let mut dev = FileDevice::open(image.path()).unwrap();
+    let offset = physical * 1024 + 9;
+    let mut byte = [0u8; 1];
+    dev.read_at(offset, &mut byte).unwrap();
+    byte[0] ^= 0xFF;
+    dev.write_at(offset, &byte).unwrap();
+    drop(dev);
+
+    let out = scrub(image.path());
+    assert_eq!(out.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("block {physical}: checksum mismatch")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("1 errors found"));
+}
+
+#[test]
+fn missing_image_exits_one() {
+    let out = scrub(Path::new("definitely-not-a-real-image.img"));
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn wrong_argument_count_exits_one() {
+    let out = Command::new(env!("CARGO_BIN_EXE_tpt-filesystem-scrub"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+}

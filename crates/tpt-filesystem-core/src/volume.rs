@@ -1,0 +1,551 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! A mounted subvolume: the file and directory operations users call (SPEC.md section 9).
+//!
+//! Operations change the in-memory trees. Nothing is durable until [`Volume::sync`]
+//! (crash-safe via the intent log) or [`Volume::commit`] (checkpoint) is called.
+//! Timestamps are supplied by the caller in nanoseconds, so the core needs no clock.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::block::BlockDevice;
+use crate::directory::{self, DirEntry};
+use crate::error::{Error, Result};
+use crate::extent::{self, Extent};
+use crate::inode::{self, FileType, Inode, ROOT_INODE, S_IFDIR};
+use crate::store::BlockStore;
+
+/// Subvolume used by the single-subvolume API.
+pub const DEFAULT_SUBVOLUME: u64 = 1;
+
+/// Mode permission bits are masked to this range.
+const PERMISSION_MASK: u32 = 0o7777;
+
+/// A subvolume of a mounted filesystem.
+pub struct Volume<D: BlockDevice> {
+    store: BlockStore<D>,
+    subvolume: u64,
+}
+
+impl<D: BlockDevice> Volume<D> {
+    /// Mounts the device and opens the default subvolume.
+    pub fn open(dev: D) -> Result<Self> {
+        Ok(Self {
+            store: BlockStore::open(dev)?,
+            subvolume: DEFAULT_SUBVOLUME,
+        })
+    }
+
+    /// Creates the subvolume's root directory and checkpoints.
+    ///
+    /// Returns [`Error::AlreadyExists`] if the root directory is already present.
+    pub fn create_root(&mut self, now: u64) -> Result<()> {
+        if inode::get(&mut self.store, self.subvolume, ROOT_INODE)?.is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        let root = Inode::new(ROOT_INODE, S_IFDIR | 0o755, now);
+        inode::put(&mut self.store, self.subvolume, &root)?;
+        self.store.commit()
+    }
+
+    /// Returns the inode `ino`, if it exists.
+    pub fn getattr(&mut self, ino: u64) -> Result<Option<Inode>> {
+        inode::get(&mut self.store, self.subvolume, ino)
+    }
+
+    /// Finds `name` in directory `parent`.
+    pub fn lookup(&mut self, parent: u64, name: &str) -> Result<Option<DirEntry>> {
+        self.require_dir(parent)?;
+        directory::lookup(&mut self.store, self.subvolume, parent, name)
+    }
+
+    /// Lists the entries of directory `dir`, in hash order.
+    pub fn readdir(&mut self, dir: u64) -> Result<Vec<DirEntry>> {
+        self.require_dir(dir)?;
+        directory::list(&mut self.store, self.subvolume, dir)
+    }
+
+    /// Creates a file or directory `name` in `parent` and returns its inode number.
+    ///
+    /// `permissions` is the permission bits (for example `0o644`). The type comes from `kind`.
+    pub fn create(
+        &mut self,
+        parent: u64,
+        name: &str,
+        kind: FileType,
+        permissions: u32,
+        now: u64,
+    ) -> Result<u64> {
+        directory::validate_name(name)?;
+        let mut dir = self.require_dir(parent)?;
+        if directory::lookup(&mut self.store, self.subvolume, parent, name)?.is_some() {
+            return Err(Error::AlreadyExists);
+        }
+
+        let ino = inode::allocate(&mut self.store, self.subvolume)?;
+        let mode = kind.mode_bits() | (permissions & PERMISSION_MASK);
+        inode::put(&mut self.store, self.subvolume, &Inode::new(ino, mode, now))?;
+        directory::add(
+            &mut self.store,
+            self.subvolume,
+            parent,
+            DirEntry {
+                inode: ino,
+                file_type: kind,
+                name: String::from(name),
+            },
+        )?;
+
+        if kind == FileType::Directory {
+            dir.nlink += 1;
+        }
+        dir.mtime = now;
+        dir.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &dir)?;
+        Ok(ino)
+    }
+
+    /// Removes the non-directory `name` from `parent`. When the last link goes away, the
+    /// inode and its data blocks are freed.
+    pub fn unlink(&mut self, parent: u64, name: &str, now: u64) -> Result<()> {
+        let mut dir = self.require_dir(parent)?;
+        let entry = self.find(parent, name)?;
+        if entry.file_type == FileType::Directory {
+            return Err(Error::IsADirectory);
+        }
+        directory::remove(&mut self.store, self.subvolume, parent, name)?;
+
+        let mut target =
+            inode::get(&mut self.store, self.subvolume, entry.inode)?.ok_or(Error::CorruptNode)?;
+        target.nlink -= 1;
+        target.ctime = now;
+        if target.nlink == 0 {
+            extent::free_file(&mut self.store, self.subvolume, entry.inode)?;
+            inode::delete(&mut self.store, self.subvolume, entry.inode)?;
+        } else {
+            inode::put(&mut self.store, self.subvolume, &target)?;
+        }
+
+        dir.mtime = now;
+        dir.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &dir)
+    }
+
+    /// Removes the empty directory `name` from `parent`.
+    pub fn rmdir(&mut self, parent: u64, name: &str, now: u64) -> Result<()> {
+        let mut dir = self.require_dir(parent)?;
+        let entry = self.find(parent, name)?;
+        if entry.file_type != FileType::Directory {
+            return Err(Error::NotADirectory);
+        }
+        if !directory::list(&mut self.store, self.subvolume, entry.inode)?.is_empty() {
+            return Err(Error::DirectoryNotEmpty);
+        }
+        directory::remove(&mut self.store, self.subvolume, parent, name)?;
+        inode::delete(&mut self.store, self.subvolume, entry.inode)?;
+
+        dir.nlink -= 1;
+        dir.mtime = now;
+        dir.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &dir)
+    }
+
+    /// Writes `data` into file `ino` at byte `offset` and returns the number of bytes
+    /// written.
+    ///
+    /// Each touched block is rewritten copy-on-write to a fresh block. A partially
+    /// written block keeps its other bytes. The file grows to cover the write.
+    pub fn write(&mut self, ino: u64, offset: u64, data: &[u8], now: u64) -> Result<usize> {
+        let mut node = self.require_file(ino)?;
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(Error::FileTooLarge)?;
+        let bs = self.block_size();
+
+        let mut written = 0usize;
+        while written < data.len() {
+            let pos = offset + written as u64;
+            let index = pos / bs as u64;
+            let in_block = (pos % bs as u64) as usize;
+            let n = (bs - in_block).min(data.len() - written);
+
+            let mut block = match extent::lookup(&mut self.store, self.subvolume, ino, index)? {
+                Some(current) if n < bs => self.store.read_data_block(current.physical)?,
+                _ => alloc::vec![0u8; bs],
+            };
+            block[in_block..in_block + n].copy_from_slice(&data[written..written + n]);
+
+            let physical = self.store.alloc_data_block()?;
+            self.store.write_data_block(physical, &block)?;
+            match extent::set(
+                &mut self.store,
+                self.subvolume,
+                ino,
+                index,
+                Extent::single(physical),
+            )? {
+                Some(previous) => self.store.free_data_block(previous.physical)?,
+                None => node.blocks += 1,
+            }
+            written += n;
+        }
+
+        node.size = node.size.max(end);
+        node.mtime = now;
+        node.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &node)?;
+        Ok(written)
+    }
+
+    /// Reads up to `len` bytes from file `ino` starting at `offset`.
+    ///
+    /// Returns fewer bytes at end of file. Holes read as zeros.
+    pub fn read(&mut self, ino: u64, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let node = self.require_file(ino)?;
+        if offset >= node.size {
+            return Ok(Vec::new());
+        }
+        let want = (node.size - offset).min(len as u64) as usize;
+        let bs = self.block_size();
+
+        let mut out = Vec::with_capacity(want);
+        while out.len() < want {
+            let pos = offset + out.len() as u64;
+            let index = pos / bs as u64;
+            let in_block = (pos % bs as u64) as usize;
+            let n = (bs - in_block).min(want - out.len());
+            match extent::lookup(&mut self.store, self.subvolume, ino, index)? {
+                Some(current) => {
+                    let block = self.store.read_data_block(current.physical)?;
+                    out.extend_from_slice(&block[in_block..in_block + n]);
+                }
+                None => out.resize(out.len() + n, 0),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Makes all changes crash-safe. Data blocks are flushed first, then the metadata
+    /// that points at them is appended to the intent log.
+    pub fn sync(&mut self) -> Result<()> {
+        self.store.flush_device()?;
+        self.store.sync()
+    }
+
+    /// Checkpoints all changes: writes the superblock and resets the intent log.
+    pub fn commit(&mut self) -> Result<()> {
+        self.store.commit()
+    }
+
+    /// Number of free blocks on the device.
+    pub fn free_blocks(&self) -> u64 {
+        self.store.allocator().free_blocks()
+    }
+
+    /// Verifies every checksum on the device, across all subvolumes.
+    ///
+    /// Reads only. Changes are not committed by this call.
+    pub fn scrub(&mut self) -> crate::scrub::ScrubReport {
+        crate::scrub::scrub(&mut self.store)
+    }
+
+    /// Consumes the volume and returns the device, for example to remount it.
+    pub fn into_device(self) -> D {
+        self.store.into_device()
+    }
+
+    fn block_size(&self) -> usize {
+        self.store.superblock().block_size as usize
+    }
+
+    fn require_dir(&mut self, ino: u64) -> Result<Inode> {
+        match inode::get(&mut self.store, self.subvolume, ino)? {
+            None => Err(Error::NotFound),
+            Some(node) if node.is_dir() => Ok(node),
+            Some(_) => Err(Error::NotADirectory),
+        }
+    }
+
+    fn require_file(&mut self, ino: u64) -> Result<Inode> {
+        match inode::get(&mut self.store, self.subvolume, ino)? {
+            None => Err(Error::NotFound),
+            Some(node) if node.is_dir() => Err(Error::IsADirectory),
+            Some(node) => Ok(node),
+        }
+    }
+
+    fn find(&mut self, parent: u64, name: &str) -> Result<DirEntry> {
+        directory::lookup(&mut self.store, self.subvolume, parent, name)?.ok_or(Error::NotFound)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::MemDevice;
+    use crate::mkfs::{FormatOptions, format};
+
+    const PERMS: u32 = 0o644;
+
+    fn fresh_volume() -> Volume<MemDevice> {
+        let mut dev = MemDevice::new(1024 * 1024);
+        format(
+            &mut dev,
+            &FormatOptions {
+                block_size: 1024,
+                uuid: [9; 16],
+                dir_hash_key: [7; 16],
+                creation_time: 0,
+                log_blocks: 16,
+            },
+        )
+        .unwrap();
+        let mut volume = Volume::open(dev).unwrap();
+        volume.create_root(0).unwrap();
+        volume
+    }
+
+    fn names(entries: &[DirEntry]) -> Vec<String> {
+        let mut names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn root_directory_exists_with_two_links() {
+        let mut vol = fresh_volume();
+        let root = vol.getattr(ROOT_INODE).unwrap().unwrap();
+        assert!(root.is_dir());
+        assert_eq!(root.nlink, 2);
+        assert_eq!(vol.create_root(0), Err(Error::AlreadyExists));
+    }
+
+    #[test]
+    fn create_lookup_and_readdir() {
+        let mut vol = fresh_volume();
+        let dir = vol
+            .create(ROOT_INODE, "docs", FileType::Directory, 0o755, 1)
+            .unwrap();
+        let file = vol
+            .create(ROOT_INODE, "notes.txt", FileType::Regular, PERMS, 2)
+            .unwrap();
+        assert_ne!(dir, file);
+
+        let found = vol.lookup(ROOT_INODE, "notes.txt").unwrap().unwrap();
+        assert_eq!(found.inode, file);
+        assert_eq!(found.file_type, FileType::Regular);
+        assert_eq!(vol.lookup(ROOT_INODE, "missing").unwrap(), None);
+
+        let root_entries = vol.readdir(ROOT_INODE).unwrap();
+        assert_eq!(names(&root_entries), ["docs", "notes.txt"]);
+
+        let node = vol.getattr(file).unwrap().unwrap();
+        assert_eq!(node.mode, crate::inode::S_IFREG | PERMS);
+        assert_eq!(node.nlink, 1);
+        // The root gained a link for the new subdirectory.
+        assert_eq!(vol.getattr(ROOT_INODE).unwrap().unwrap().nlink, 3);
+    }
+
+    #[test]
+    fn invalid_operations_are_rejected() {
+        let mut vol = fresh_volume();
+        let file = vol
+            .create(ROOT_INODE, "f", FileType::Regular, PERMS, 0)
+            .unwrap();
+
+        assert_eq!(
+            vol.create(ROOT_INODE, "f", FileType::Regular, PERMS, 0),
+            Err(Error::AlreadyExists)
+        );
+        assert_eq!(
+            vol.create(file, "child", FileType::Regular, PERMS, 0),
+            Err(Error::NotADirectory)
+        );
+        assert_eq!(
+            vol.create(ROOT_INODE, "a/b", FileType::Regular, PERMS, 0),
+            Err(Error::InvalidName)
+        );
+        assert_eq!(
+            vol.create(999, "x", FileType::Regular, PERMS, 0),
+            Err(Error::NotFound)
+        );
+    }
+
+    #[test]
+    fn unlink_frees_the_inode_and_rmdir_requires_empty_directories() {
+        let mut vol = fresh_volume();
+        let dir = vol
+            .create(ROOT_INODE, "d", FileType::Directory, 0o755, 0)
+            .unwrap();
+        let file = vol
+            .create(dir, "inner", FileType::Regular, PERMS, 0)
+            .unwrap();
+
+        assert_eq!(vol.rmdir(ROOT_INODE, "d", 0), Err(Error::DirectoryNotEmpty));
+        assert_eq!(vol.unlink(ROOT_INODE, "d", 0), Err(Error::IsADirectory));
+        assert_eq!(vol.rmdir(ROOT_INODE, "d", 0), Err(Error::DirectoryNotEmpty));
+
+        vol.unlink(dir, "inner", 5).unwrap();
+        assert_eq!(vol.getattr(file).unwrap(), None);
+
+        vol.rmdir(ROOT_INODE, "d", 6).unwrap();
+        assert_eq!(vol.lookup(ROOT_INODE, "d").unwrap(), None);
+        assert_eq!(vol.getattr(ROOT_INODE).unwrap().unwrap().nlink, 2);
+    }
+
+    #[test]
+    fn inode_numbers_survive_remount() {
+        let mut vol = fresh_volume();
+        let first = vol
+            .create(ROOT_INODE, "a", FileType::Regular, PERMS, 0)
+            .unwrap();
+        let second = vol
+            .create(ROOT_INODE, "b", FileType::Regular, PERMS, 0)
+            .unwrap();
+        vol.sync().unwrap();
+
+        let mut vol = Volume::open(vol.into_device()).unwrap();
+        assert_eq!(vol.lookup(ROOT_INODE, "a").unwrap().unwrap().inode, first);
+        assert_eq!(vol.lookup(ROOT_INODE, "b").unwrap().unwrap().inode, second);
+        let third = vol
+            .create(ROOT_INODE, "c", FileType::Regular, PERMS, 0)
+            .unwrap();
+        assert!(third > second);
+    }
+
+    #[test]
+    fn unsynced_changes_are_lost_on_crash() {
+        let mut vol = fresh_volume();
+        vol.create(ROOT_INODE, "gone", FileType::Regular, PERMS, 0)
+            .unwrap();
+        let mut vol = Volume::open(vol.into_device()).unwrap();
+        assert_eq!(vol.lookup(ROOT_INODE, "gone").unwrap(), None);
+    }
+
+    #[test]
+    fn large_directory_survives_splits_and_remount() {
+        let mut vol = fresh_volume();
+        for i in 0..200 {
+            vol.create(
+                ROOT_INODE,
+                &alloc::format!("file-{i:03}"),
+                FileType::Regular,
+                PERMS,
+                0,
+            )
+            .unwrap();
+            if i % 20 == 19 {
+                vol.sync().unwrap();
+            }
+        }
+        vol.commit().unwrap();
+
+        let mut vol = Volume::open(vol.into_device()).unwrap();
+        assert_eq!(vol.readdir(ROOT_INODE).unwrap().len(), 200);
+        for i in 0..200 {
+            let name = alloc::format!("file-{i:03}");
+            assert!(vol.lookup(ROOT_INODE, &name).unwrap().is_some());
+        }
+    }
+
+    fn new_file(vol: &mut Volume<MemDevice>, name: &str) -> u64 {
+        vol.create(ROOT_INODE, name, FileType::Regular, PERMS, 0)
+            .unwrap()
+    }
+
+    #[test]
+    fn write_then_read_across_block_boundaries() {
+        let mut vol = fresh_volume();
+        let file = new_file(&mut vol, "data");
+        let data: Vec<u8> = (0..2500).map(|i| (i % 251) as u8).collect();
+
+        assert_eq!(vol.write(file, 100, &data, 1).unwrap(), 2500);
+        assert_eq!(vol.getattr(file).unwrap().unwrap().size, 2600);
+        assert_eq!(vol.read(file, 100, 2500).unwrap(), data);
+        assert_eq!(vol.read(file, 0, 100).unwrap(), alloc::vec![0u8; 100]);
+    }
+
+    #[test]
+    fn partial_overwrite_keeps_neighbouring_bytes() {
+        let mut vol = fresh_volume();
+        let file = new_file(&mut vol, "rmw");
+        vol.write(file, 0, b"abcdefgh", 1).unwrap();
+        vol.write(file, 2, b"XY", 2).unwrap();
+        assert_eq!(vol.read(file, 0, 8).unwrap(), b"abXYefgh");
+    }
+
+    #[test]
+    fn holes_read_as_zeros_and_reads_stop_at_eof() {
+        let mut vol = fresh_volume();
+        let file = new_file(&mut vol, "sparse");
+        vol.write(file, 5000, b"tail", 1).unwrap();
+
+        let mut expected = alloc::vec![0u8; 5000];
+        expected.extend_from_slice(b"tail");
+        assert_eq!(vol.read(file, 0, 5004).unwrap(), expected);
+        assert_eq!(vol.read(file, 5004, 10).unwrap(), Vec::<u8>::new());
+        assert_eq!(vol.read(file, 5001, 100).unwrap(), b"ail");
+    }
+
+    #[test]
+    fn data_survives_sync_and_remount_without_being_overwritten() {
+        let mut vol = fresh_volume();
+        let first = new_file(&mut vol, "first");
+        vol.write(first, 0, &alloc::vec![0xAA; 3000], 1).unwrap();
+        vol.sync().unwrap();
+
+        // Remount, then write a second file. Its blocks must not reuse the first file's.
+        let mut vol = Volume::open(vol.into_device()).unwrap();
+        assert_eq!(vol.read(first, 0, 3000).unwrap(), alloc::vec![0xAA; 3000]);
+        let second = new_file(&mut vol, "second");
+        vol.write(second, 0, &alloc::vec![0x55; 3000], 2).unwrap();
+        vol.sync().unwrap();
+
+        let mut vol = Volume::open(vol.into_device()).unwrap();
+        assert_eq!(vol.read(first, 0, 3000).unwrap(), alloc::vec![0xAA; 3000]);
+        assert_eq!(vol.read(second, 0, 3000).unwrap(), alloc::vec![0x55; 3000]);
+    }
+
+    #[test]
+    fn writing_a_directory_or_reading_it_is_rejected() {
+        let mut vol = fresh_volume();
+        assert_eq!(vol.write(ROOT_INODE, 0, b"x", 0), Err(Error::IsADirectory));
+        assert_eq!(vol.read(ROOT_INODE, 0, 1), Err(Error::IsADirectory));
+    }
+
+    #[test]
+    fn unlink_frees_data_blocks() {
+        let mut vol = fresh_volume();
+        vol.commit().unwrap();
+        let baseline = vol.free_blocks();
+
+        let file = new_file(&mut vol, "big");
+        vol.write(file, 0, &alloc::vec![7u8; 5 * 1024], 1).unwrap();
+        vol.commit().unwrap();
+        assert!(vol.free_blocks() < baseline);
+
+        vol.unlink(ROOT_INODE, "big", 2).unwrap();
+        vol.commit().unwrap();
+        assert_eq!(vol.free_blocks(), baseline);
+    }
+
+    #[test]
+    fn rewriting_a_file_does_not_leak_blocks() {
+        let mut vol = fresh_volume();
+        vol.commit().unwrap();
+        let baseline = vol.free_blocks();
+
+        let file = new_file(&mut vol, "churn");
+        vol.commit().unwrap();
+        for round in 0..10u8 {
+            vol.write(file, 0, &alloc::vec![round; 3 * 1024], round.into())
+                .unwrap();
+            vol.commit().unwrap();
+        }
+        assert_eq!(vol.read(file, 0, 1).unwrap(), [9]);
+
+        vol.unlink(ROOT_INODE, "churn", 0).unwrap();
+        vol.commit().unwrap();
+        assert_eq!(vol.free_blocks(), baseline);
+    }
+}

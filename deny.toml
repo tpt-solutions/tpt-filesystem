@@ -1,0 +1,14 @@
+# cargo-deny configuration: license policy for tpt-filesystem.
+# Run with: cargo deny check licenses
+#
+# cargo-deny evaluates SPDX OR-expressions: a crate passes if ANY alternative is
+# allowed. Allowing only "MIT" therefore enforces "MIT-electable": dual-licensed
+# crates such as "MIT OR Apache-2.0" pass, Apache-2.0-only crates fail, and
+# GPL / AGPL / CDDL crates fail.
+
+[licenses]
+allow = ["MIT"]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"

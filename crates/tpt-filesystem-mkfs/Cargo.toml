@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "tpt-filesystem-mkfs"
+description = "Formats an image file as a new tpt-filesystem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tpt-filesystem-core = { path = "../tpt-filesystem-core" }

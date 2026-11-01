@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Error types for the core library.
+
+use core::fmt;
+
+/// Errors returned by the core library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+    /// The underlying block device reported an I/O failure.
+    Io,
+    /// A read or write fell outside the device, or an offset overflowed.
+    OutOfBounds,
+    /// A structure did not start with its expected magic number.
+    BadMagic,
+    /// The on-disk format version is not supported by this build.
+    UnsupportedVersion(u32),
+    /// The block size is not a power of two between 512 and 65536 bytes.
+    InvalidBlockSize(u32),
+    /// A stored checksum does not match the data.
+    ChecksumMismatch,
+    /// The checksum algorithm id is unknown or not implemented yet.
+    UnsupportedChecksum(u32),
+    /// Neither superblock copy is valid.
+    NoValidSuperblock,
+    /// The transaction sequence number would overflow.
+    SequenceOverflow,
+    /// A B-tree node does not fit in one block.
+    NodeTooLarge,
+    /// A value is too large to store in a B-tree leaf.
+    ValueTooLarge,
+    /// A tree node is structurally invalid (for example, a truncated body).
+    CorruptNode,
+    /// A block pointer lies outside the data area.
+    InvalidPointer,
+    /// No free run is large enough for the request.
+    NoSpace,
+    /// A block range was freed that is not currently allocated.
+    InvalidFree,
+    /// The device is too small to hold a filesystem.
+    DeviceTooSmall,
+    /// The intent log is smaller than the minimum size.
+    LogTooSmall,
+    /// The intent log has no room for the records; a checkpoint is needed.
+    LogFull,
+    /// A file name is empty, too long, `.`/`..`, or contains `/` or NUL.
+    InvalidName,
+    /// An entry with this name already exists.
+    AlreadyExists,
+    /// No such file or directory.
+    NotFound,
+    /// A directory was required, but the inode is not one.
+    NotADirectory,
+    /// A non-directory was required, but the inode is a directory.
+    IsADirectory,
+    /// The directory still has entries.
+    DirectoryNotEmpty,
+    /// The file offset or length would overflow the file size.
+    FileTooLarge,
+}
+
+/// Convenience alias for results in this crate.
+pub type Result<T> = core::result::Result<T, Error>;
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io => write!(f, "I/O error on block device"),
+            Error::OutOfBounds => write!(f, "access outside device bounds"),
+            Error::BadMagic => write!(f, "bad magic number"),
+            Error::UnsupportedVersion(v) => write!(f, "unsupported format version {v}"),
+            Error::InvalidBlockSize(s) => write!(f, "invalid block size {s}"),
+            Error::ChecksumMismatch => write!(f, "checksum mismatch"),
+            Error::UnsupportedChecksum(id) => write!(f, "unsupported checksum algorithm {id}"),
+            Error::NoValidSuperblock => write!(f, "no valid superblock copy found"),
+            Error::SequenceOverflow => write!(f, "transaction sequence overflow"),
+            Error::NodeTooLarge => write!(f, "B-tree node does not fit in one block"),
+            Error::ValueTooLarge => write!(f, "value too large for a B-tree leaf"),
+            Error::CorruptNode => write!(f, "corrupt tree node"),
+            Error::InvalidPointer => write!(f, "block pointer outside the data area"),
+            Error::NoSpace => write!(f, "no free space"),
+            Error::InvalidFree => write!(f, "invalid free of unallocated blocks"),
+            Error::DeviceTooSmall => write!(f, "device too small for a filesystem"),
+            Error::LogTooSmall => write!(f, "intent log is smaller than the minimum"),
+            Error::LogFull => write!(f, "intent log is full"),
+            Error::InvalidName => write!(f, "invalid file name"),
+            Error::AlreadyExists => write!(f, "file exists"),
+            Error::NotFound => write!(f, "no such file or directory"),
+            Error::NotADirectory => write!(f, "not a directory"),
+            Error::IsADirectory => write!(f, "is a directory"),
+            Error::DirectoryNotEmpty => write!(f, "directory not empty"),
+            Error::FileTooLarge => write!(f, "file offset or length too large"),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for Error {}

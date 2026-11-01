@@ -1,0 +1,675 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Generic copy-on-write B-tree (SPEC.md sections 4 and 5, Appendix B2 and B9).
+//!
+//! Keys are `u128`. Tuple keys are packed high-to-low so integer order equals
+//! lexicographic tuple order. Values are opaque byte strings. A modification writes
+//! new nodes along the changed path and frees the old ones through the [`NodeStore`].
+//! The store defers reuse of freed nodes until commit.
+//!
+//! Deletion does not rebalance. Underfull nodes stay until their last entry is removed.
+//! Depth stays uniform and keys stay sorted. Rebalancing is a later step.
+
+use alloc::vec::Vec;
+
+use crate::checksum::ChecksumAlgorithm;
+use crate::error::{Error, Result};
+use crate::layout::{self as l, get_u32, get_u64, put_u32, put_u64};
+
+/// B-tree key. Tuple keys are packed into the integer, high field first.
+pub type Key = u128;
+
+const HEADER: usize = l::BT_KEYS_START;
+const FOOTER: usize = 8;
+const LEAF_ENTRY_OVERHEAD: usize = 16 + 4;
+const INTERNAL_ENTRY: usize = 16 + 8;
+
+/// Split result: the separator key and the new right-hand node.
+type Split = Option<(Key, u64)>;
+
+/// A decoded tree node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Node {
+    /// Leaf node holding sorted `(key, value)` items.
+    Leaf(Vec<(Key, Vec<u8>)>),
+    /// Internal node holding sorted `(minimum key, child block)` entries.
+    Internal(Vec<(Key, u64)>),
+}
+
+/// Per-node metadata stored in the node header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeMeta {
+    /// Tree identifier (SPEC.md section 4).
+    pub tree_type: u64,
+    /// Transaction that wrote the node.
+    pub transaction_seq: u64,
+}
+
+/// Block-level storage used by the tree code.
+pub trait NodeStore {
+    /// Size of one node block in bytes.
+    fn block_size(&self) -> usize;
+    /// Checksum algorithm applied to nodes.
+    fn checksum_algorithm(&self) -> ChecksumAlgorithm;
+    /// Sequence number stamped on nodes written by the current transaction.
+    fn write_seq(&self) -> u64;
+    /// Reads and returns the raw bytes of block `ptr`.
+    fn read_block(&mut self, ptr: u64) -> Result<Vec<u8>>;
+    /// Allocates a new block, writes `bytes` to it, and returns its number.
+    fn write_new_block(&mut self, bytes: &[u8]) -> Result<u64>;
+    /// Marks block `ptr` as no longer referenced by the current tree.
+    fn free_block(&mut self, ptr: u64) -> Result<()>;
+}
+
+/// A handle to one tree: its root block (0 = empty) and tree type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tree {
+    /// Root block, or 0 for an empty tree.
+    pub root: u64,
+    /// Tree identifier written into every node.
+    pub tree_type: u64,
+}
+
+impl Tree {
+    /// Returns an empty tree of the given type.
+    pub fn empty(tree_type: u64) -> Self {
+        Self { root: 0, tree_type }
+    }
+
+    /// Returns a handle to an existing tree rooted at `root`.
+    pub fn from_root(root: u64, tree_type: u64) -> Self {
+        Self { root, tree_type }
+    }
+
+    /// Returns true if the tree has no nodes.
+    pub fn is_empty(&self) -> bool {
+        self.root == 0
+    }
+}
+
+/// Largest value that fits in a leaf. Three such items always fit in one node,
+/// which guarantees that a split produces two nodes that each fit.
+pub fn max_value_len(block_size: usize) -> usize {
+    ((block_size - HEADER - FOOTER) / 3).saturating_sub(LEAF_ENTRY_OVERHEAD)
+}
+
+fn node_len(node: &Node) -> usize {
+    HEADER
+        + FOOTER
+        + match node {
+            Node::Leaf(items) => items
+                .iter()
+                .map(|(_, v)| LEAF_ENTRY_OVERHEAD + v.len())
+                .sum(),
+            Node::Internal(children) => children.len() * INTERNAL_ENTRY,
+        }
+}
+
+/// Serializes `node` into a block of `block_size` bytes, including its checksum.
+pub fn encode(
+    node: &Node,
+    meta: NodeMeta,
+    block_size: usize,
+    alg: ChecksumAlgorithm,
+) -> Result<Vec<u8>> {
+    if node_len(node) > block_size {
+        return Err(Error::NodeTooLarge);
+    }
+    let mut buf = alloc::vec![0u8; block_size];
+    put_u64(&mut buf, 0, l::BTREE_MAGIC);
+    let (level, count) = match node {
+        Node::Leaf(items) => (0, items.len()),
+        Node::Internal(children) => (1, children.len()),
+    };
+    put_u32(&mut buf, l::BT_LEVEL, level);
+    put_u32(&mut buf, l::BT_NUM_KEYS, count as u32);
+    put_u64(&mut buf, l::BT_TRANSACTION_SEQ, meta.transaction_seq);
+    put_u64(&mut buf, l::BT_TREE_TYPE, meta.tree_type);
+
+    let mut off = HEADER;
+    match node {
+        Node::Leaf(items) => {
+            for (key, value) in items {
+                buf[off..off + 16].copy_from_slice(&key.to_le_bytes());
+                off += 16;
+                put_u32(&mut buf, off, value.len() as u32);
+                off += 4;
+                buf[off..off + value.len()].copy_from_slice(value);
+                off += value.len();
+            }
+        }
+        Node::Internal(children) => {
+            for (key, child) in children {
+                buf[off..off + 16].copy_from_slice(&key.to_le_bytes());
+                off += 16;
+                put_u64(&mut buf, off, *child);
+                off += 8;
+            }
+        }
+    }
+
+    put_u64(&mut buf, block_size - FOOTER, l::BTREE_FOOTER_MAGIC);
+    let checksum = alg.checksum_field(&buf)?;
+    buf[l::BT_CHECKSUM..l::BT_CHECKSUM + 32].copy_from_slice(&checksum);
+    Ok(buf)
+}
+
+/// Parses and verifies one node block.
+///
+/// Checks the magics, the checksum, and the entry bounds. Any failure returns an error;
+/// no partially decoded node is returned.
+pub fn decode(buf: &[u8], alg: ChecksumAlgorithm) -> Result<(Node, NodeMeta)> {
+    let len = buf.len();
+    if len < HEADER + FOOTER {
+        return Err(Error::CorruptNode);
+    }
+    if get_u64(buf, 0) != l::BTREE_MAGIC {
+        return Err(Error::BadMagic);
+    }
+    if get_u64(buf, len - FOOTER) != l::BTREE_FOOTER_MAGIC {
+        return Err(Error::CorruptNode);
+    }
+
+    let mut stored = [0u8; 32];
+    stored.copy_from_slice(&buf[l::BT_CHECKSUM..l::BT_CHECKSUM + 32]);
+    let mut zeroed = buf.to_vec();
+    zeroed[l::BT_CHECKSUM..l::BT_CHECKSUM + 32].fill(0);
+    alg.verify(&zeroed, &stored)?;
+
+    let level = get_u32(buf, l::BT_LEVEL);
+    let count = get_u32(buf, l::BT_NUM_KEYS) as usize;
+    let meta = NodeMeta {
+        tree_type: get_u64(buf, l::BT_TREE_TYPE),
+        transaction_seq: get_u64(buf, l::BT_TRANSACTION_SEQ),
+    };
+
+    let body = &buf[HEADER..len - FOOTER];
+    let mut off = 0usize;
+    let node = if level == 0 {
+        let mut items = Vec::new();
+        for _ in 0..count {
+            let key = read_key(body, off)?;
+            off += 16;
+            let vlen = read_u32_at(body, off)? as usize;
+            off += 4;
+            let value = body
+                .get(off..off + vlen)
+                .ok_or(Error::CorruptNode)?
+                .to_vec();
+            off += vlen;
+            items.push((key, value));
+        }
+        Node::Leaf(items)
+    } else {
+        let mut children = Vec::new();
+        for _ in 0..count {
+            let key = read_key(body, off)?;
+            off += 16;
+            let child = read_u64_at(body, off)?;
+            off += 8;
+            children.push((key, child));
+        }
+        Node::Internal(children)
+    };
+    Ok((node, meta))
+}
+
+fn read_key(body: &[u8], off: usize) -> Result<Key> {
+    let bytes: [u8; 16] = body
+        .get(off..off + 16)
+        .ok_or(Error::CorruptNode)?
+        .try_into()
+        .map_err(|_| Error::CorruptNode)?;
+    Ok(Key::from_le_bytes(bytes))
+}
+
+fn read_u32_at(body: &[u8], off: usize) -> Result<u32> {
+    let bytes: [u8; 4] = body
+        .get(off..off + 4)
+        .ok_or(Error::CorruptNode)?
+        .try_into()
+        .map_err(|_| Error::CorruptNode)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_u64_at(body: &[u8], off: usize) -> Result<u64> {
+    let bytes: [u8; 8] = body
+        .get(off..off + 8)
+        .ok_or(Error::CorruptNode)?
+        .try_into()
+        .map_err(|_| Error::CorruptNode)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn read_node<S: NodeStore>(store: &mut S, ptr: u64) -> Result<(Node, NodeMeta)> {
+    let bytes = store.read_block(ptr)?;
+    decode(&bytes, store.checksum_algorithm())
+}
+
+fn write_node<S: NodeStore>(store: &mut S, tree: &Tree, node: &Node) -> Result<u64> {
+    let meta = NodeMeta {
+        tree_type: tree.tree_type,
+        transaction_seq: store.write_seq(),
+    };
+    let bytes = encode(node, meta, store.block_size(), store.checksum_algorithm())?;
+    store.write_new_block(&bytes)
+}
+
+fn replace_node<S: NodeStore>(store: &mut S, tree: &Tree, old: u64, node: &Node) -> Result<u64> {
+    let new = write_node(store, tree, node)?;
+    store.free_block(old)?;
+    Ok(new)
+}
+
+/// Index of the child whose range contains `key`. Keys below the first entry map to 0.
+fn child_index(children: &[(Key, u64)], key: Key) -> usize {
+    children
+        .partition_point(|(k, _)| *k <= key)
+        .saturating_sub(1)
+}
+
+/// Chooses the split point so both halves hold roughly equal bytes.
+///
+/// Always returns an index in `1..sizes.len()`, so both halves are non-empty.
+fn byte_split(sizes: &[usize]) -> usize {
+    let total: usize = sizes.iter().sum();
+    let mut acc = 0;
+    let mut i = 0;
+    while i + 1 < sizes.len() && acc * 2 < total {
+        acc += sizes[i];
+        i += 1;
+    }
+    i.max(1)
+}
+
+/// Looks up `key` in `tree`.
+pub fn get<S: NodeStore>(store: &mut S, tree: &Tree, key: Key) -> Result<Option<Vec<u8>>> {
+    if tree.is_empty() {
+        return Ok(None);
+    }
+    let mut ptr = tree.root;
+    loop {
+        let (node, _) = read_node(store, ptr)?;
+        match node {
+            Node::Leaf(items) => {
+                return Ok(items
+                    .binary_search_by_key(&key, |(k, _)| *k)
+                    .ok()
+                    .map(|i| items[i].1.clone()));
+            }
+            Node::Internal(children) => ptr = children[child_index(&children, key)].1,
+        }
+    }
+}
+
+/// Inserts `key` with `value`, or replaces the value if the key already exists.
+///
+/// Returns [`Error::ValueTooLarge`] if `value` exceeds [`max_value_len`].
+pub fn insert<S: NodeStore>(store: &mut S, tree: &mut Tree, key: Key, value: &[u8]) -> Result<()> {
+    if value.len() > max_value_len(store.block_size()) {
+        return Err(Error::ValueTooLarge);
+    }
+    if tree.is_empty() {
+        let node = Node::Leaf(alloc::vec![(key, value.to_vec())]);
+        tree.root = write_node(store, tree, &node)?;
+        return Ok(());
+    }
+    let (new_root, split) = insert_rec(store, tree, tree.root, key, value)?;
+    tree.root = match split {
+        None => new_root,
+        Some((sep, right)) => {
+            let node = Node::Internal(alloc::vec![(0, new_root), (sep, right)]);
+            write_node(store, tree, &node)?
+        }
+    };
+    Ok(())
+}
+
+fn insert_rec<S: NodeStore>(
+    store: &mut S,
+    tree: &Tree,
+    ptr: u64,
+    key: Key,
+    value: &[u8],
+) -> Result<(u64, Split)> {
+    let (node, _) = read_node(store, ptr)?;
+    match node {
+        Node::Leaf(mut items) => {
+            match items.binary_search_by_key(&key, |(k, _)| *k) {
+                Ok(i) => items[i].1 = value.to_vec(),
+                Err(i) => items.insert(i, (key, value.to_vec())),
+            }
+            finish_leaf(store, tree, ptr, items)
+        }
+        Node::Internal(mut children) => {
+            let idx = child_index(&children, key);
+            let (new_child, split) = insert_rec(store, tree, children[idx].1, key, value)?;
+            children[idx].1 = new_child;
+            if let Some((sep, right)) = split {
+                children.insert(idx + 1, (sep, right));
+            }
+            finish_internal(store, tree, ptr, children)
+        }
+    }
+}
+
+fn finish_leaf<S: NodeStore>(
+    store: &mut S,
+    tree: &Tree,
+    old: u64,
+    mut items: Vec<(Key, Vec<u8>)>,
+) -> Result<(u64, Split)> {
+    let block_size = store.block_size();
+    let len: usize = HEADER
+        + FOOTER
+        + items
+            .iter()
+            .map(|(_, v)| LEAF_ENTRY_OVERHEAD + v.len())
+            .sum::<usize>();
+    if len <= block_size {
+        let new = replace_node(store, tree, old, &Node::Leaf(items))?;
+        return Ok((new, None));
+    }
+    let sizes: Vec<usize> = items
+        .iter()
+        .map(|(_, v)| LEAF_ENTRY_OVERHEAD + v.len())
+        .collect();
+    let mid = byte_split(&sizes);
+    let right = items.split_off(mid);
+    let sep = right[0].0;
+    let left_ptr = write_node(store, tree, &Node::Leaf(items))?;
+    let right_ptr = write_node(store, tree, &Node::Leaf(right))?;
+    store.free_block(old)?;
+    Ok((left_ptr, Some((sep, right_ptr))))
+}
+
+fn finish_internal<S: NodeStore>(
+    store: &mut S,
+    tree: &Tree,
+    old: u64,
+    mut children: Vec<(Key, u64)>,
+) -> Result<(u64, Split)> {
+    let block_size = store.block_size();
+    if HEADER + FOOTER + children.len() * INTERNAL_ENTRY <= block_size {
+        let new = replace_node(store, tree, old, &Node::Internal(children))?;
+        return Ok((new, None));
+    }
+    let mid = children.len() / 2;
+    let right = children.split_off(mid);
+    let sep = right[0].0;
+    let left_ptr = write_node(store, tree, &Node::Internal(children))?;
+    let right_ptr = write_node(store, tree, &Node::Internal(right))?;
+    store.free_block(old)?;
+    Ok((left_ptr, Some((sep, right_ptr))))
+}
+
+/// Result of deleting from one subtree.
+enum Removed {
+    NotFound,
+    Updated(u64),
+    Empty,
+}
+
+/// Removes `key` from `tree`. Returns `true` if the key was present.
+pub fn delete<S: NodeStore>(store: &mut S, tree: &mut Tree, key: Key) -> Result<bool> {
+    if tree.is_empty() {
+        return Ok(false);
+    }
+    match delete_rec(store, tree, tree.root, key)? {
+        Removed::NotFound => return Ok(false),
+        Removed::Updated(new_root) => tree.root = new_root,
+        Removed::Empty => tree.root = 0,
+    }
+    collapse_root(store, tree)?;
+    Ok(true)
+}
+
+fn delete_rec<S: NodeStore>(store: &mut S, tree: &Tree, ptr: u64, key: Key) -> Result<Removed> {
+    let (node, _) = read_node(store, ptr)?;
+    match node {
+        Node::Leaf(mut items) => {
+            let Ok(i) = items.binary_search_by_key(&key, |(k, _)| *k) else {
+                return Ok(Removed::NotFound);
+            };
+            items.remove(i);
+            if items.is_empty() {
+                store.free_block(ptr)?;
+                return Ok(Removed::Empty);
+            }
+            let new = replace_node(store, tree, ptr, &Node::Leaf(items))?;
+            Ok(Removed::Updated(new))
+        }
+        Node::Internal(mut children) => {
+            let idx = child_index(&children, key);
+            match delete_rec(store, tree, children[idx].1, key)? {
+                Removed::NotFound => Ok(Removed::NotFound),
+                Removed::Updated(child) => {
+                    children[idx].1 = child;
+                    let new = replace_node(store, tree, ptr, &Node::Internal(children))?;
+                    Ok(Removed::Updated(new))
+                }
+                Removed::Empty => {
+                    children.remove(idx);
+                    if children.is_empty() {
+                        store.free_block(ptr)?;
+                        return Ok(Removed::Empty);
+                    }
+                    let new = replace_node(store, tree, ptr, &Node::Internal(children))?;
+                    Ok(Removed::Updated(new))
+                }
+            }
+        }
+    }
+}
+
+/// Lowers the root while it is an internal node with a single child.
+fn collapse_root<S: NodeStore>(store: &mut S, tree: &mut Tree) -> Result<()> {
+    while !tree.is_empty() {
+        let (node, _) = read_node(store, tree.root)?;
+        match node {
+            Node::Internal(children) if children.len() == 1 => {
+                let old = tree.root;
+                tree.root = children[0].1;
+                store.free_block(old)?;
+            }
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
+/// Returns all items with `from <= key <= to`, in key order.
+pub fn range<S: NodeStore>(
+    store: &mut S,
+    tree: &Tree,
+    from: Key,
+    to: Key,
+) -> Result<Vec<(Key, Vec<u8>)>> {
+    let mut out = Vec::new();
+    if !tree.is_empty() {
+        range_rec(store, tree.root, from, to, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn range_rec<S: NodeStore>(
+    store: &mut S,
+    ptr: u64,
+    from: Key,
+    to: Key,
+    out: &mut Vec<(Key, Vec<u8>)>,
+) -> Result<()> {
+    let (node, _) = read_node(store, ptr)?;
+    match node {
+        Node::Leaf(items) => {
+            out.extend(items.into_iter().filter(|(k, _)| *k >= from && *k <= to));
+        }
+        Node::Internal(children) => {
+            for (i, &(lo, child)) in children.iter().enumerate() {
+                let next_lo = children.get(i + 1).map(|c| c.0);
+                let starts_before_to = lo <= to;
+                let ends_after_from = next_lo.is_none_or(|next| next > from);
+                if starts_before_to && ends_after_from {
+                    range_rec(store, child, from, to, out)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Appends every node block reachable from `root` (0 = empty) to `out`.
+pub fn collect_blocks<S: NodeStore>(store: &mut S, root: u64, out: &mut Vec<u64>) -> Result<()> {
+    if root == 0 {
+        return Ok(());
+    }
+    let mut stack = alloc::vec![root];
+    while let Some(ptr) = stack.pop() {
+        out.push(ptr);
+        let (node, _) = read_node(store, ptr)?;
+        if let Node::Internal(children) = node {
+            stack.extend(children.into_iter().map(|(_, child)| child));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::MemDevice;
+    use crate::mkfs::{FormatOptions, format};
+    use crate::store::BlockStore;
+
+    pub(crate) fn new_store(block_size: u32, device_bytes: usize) -> BlockStore<MemDevice> {
+        let mut dev = MemDevice::new(device_bytes);
+        format(
+            &mut dev,
+            &FormatOptions {
+                block_size,
+                uuid: [1; 16],
+                dir_hash_key: [2; 16],
+                creation_time: 0,
+                log_blocks: 16,
+            },
+        )
+        .unwrap();
+        BlockStore::open(dev).unwrap()
+    }
+
+    fn value(i: u64) -> Vec<u8> {
+        let mut v = i.to_le_bytes().to_vec();
+        v.extend_from_slice(&[0xAB; 12]);
+        v
+    }
+
+    #[test]
+    fn node_codec_round_trips_and_detects_corruption() {
+        let node = Node::Leaf(alloc::vec![(5, b"five".to_vec()), (9, b"nine".to_vec())]);
+        let meta = NodeMeta {
+            tree_type: 3,
+            transaction_seq: 11,
+        };
+        let alg = ChecksumAlgorithm::Crc32c;
+        let mut bytes = encode(&node, meta, 512, alg).unwrap();
+        assert_eq!(decode(&bytes, alg).unwrap(), (node, meta));
+
+        bytes[HEADER] ^= 1;
+        assert_eq!(decode(&bytes, alg), Err(Error::ChecksumMismatch));
+    }
+
+    #[test]
+    fn insert_get_range_delete_across_many_splits() {
+        let mut store = new_store(512, 1024 * 1024);
+        let mut tree = Tree::empty(42);
+        for i in 0..500u64 {
+            let k = (i * 7919) % 500; // 7919 is prime, so this visits every key once.
+            insert(&mut store, &mut tree, Key::from(k), &value(k)).unwrap();
+            if i % 25 == 24 {
+                store.put_tree(42, 0, &tree).unwrap();
+                store.commit().unwrap();
+            }
+        }
+        for k in 0..500u64 {
+            assert_eq!(
+                get(&mut store, &tree, Key::from(k)).unwrap(),
+                Some(value(k))
+            );
+        }
+        let all = range(&mut store, &tree, 0, Key::MAX).unwrap();
+        assert_eq!(all.len(), 500);
+        assert!(all.windows(2).all(|w| w[0].0 < w[1].0));
+
+        for k in (0..500u64).step_by(2) {
+            assert!(delete(&mut store, &mut tree, Key::from(k)).unwrap());
+            if k % 50 == 0 {
+                store.put_tree(42, 0, &tree).unwrap();
+                store.commit().unwrap();
+            }
+        }
+        assert!(!delete(&mut store, &mut tree, 0).unwrap());
+        assert_eq!(range(&mut store, &tree, 0, Key::MAX).unwrap().len(), 250);
+        for k in 0..500u64 {
+            let found = get(&mut store, &tree, Key::from(k)).unwrap();
+            assert_eq!(found.is_some(), k % 2 == 1);
+        }
+    }
+
+    #[test]
+    fn delete_everything_empties_the_tree() {
+        let mut store = new_store(512, 256 * 1024);
+        let mut tree = Tree::empty(9);
+        for k in 0..60u64 {
+            insert(&mut store, &mut tree, Key::from(k), &value(k)).unwrap();
+        }
+        for k in 0..60u64 {
+            assert!(delete(&mut store, &mut tree, Key::from(k)).unwrap());
+        }
+        assert!(tree.is_empty());
+    }
+
+    #[test]
+    fn committed_tree_survives_reopen_and_uncommitted_changes_do_not() {
+        let mut store = new_store(1024, 256 * 1024);
+        let mut tree = Tree::empty(7);
+        for k in 0..40u64 {
+            insert(&mut store, &mut tree, Key::from(k), &value(k)).unwrap();
+        }
+        store.put_tree(7, 0, &tree).unwrap();
+        store.commit().unwrap();
+
+        insert(&mut store, &mut tree, 1000, &value(1000)).unwrap();
+        store.put_tree(7, 0, &tree).unwrap(); // not committed
+
+        let mut store = BlockStore::open(store.into_device()).unwrap();
+        let tree = store.get_tree(7, 0).unwrap();
+        assert_eq!(get(&mut store, &tree, 1000).unwrap(), None);
+        assert_eq!(get(&mut store, &tree, 39).unwrap(), Some(value(39)));
+    }
+
+    #[test]
+    fn corrupted_node_is_rejected_at_mount() {
+        let mut store = new_store(512, 256 * 1024);
+        let mut tree = Tree::empty(3);
+        for k in 0..5u64 {
+            insert(&mut store, &mut tree, Key::from(k), &value(k)).unwrap();
+        }
+        store.put_tree(3, 0, &tree).unwrap();
+        store.commit().unwrap();
+
+        let root = tree.root;
+        let mut dev = store.into_device();
+        crate::block::BlockDevice::write_at(&mut dev, root * 512 + 100, &[0xFF]).unwrap();
+        assert!(BlockStore::open(dev).is_err());
+    }
+
+    #[test]
+    fn oversized_value_is_rejected() {
+        let mut store = new_store(512, 256 * 1024);
+        let mut tree = Tree::empty(1);
+        let big = alloc::vec![0u8; max_value_len(512) + 1];
+        assert_eq!(
+            insert(&mut store, &mut tree, 1, &big),
+            Err(Error::ValueTooLarge)
+        );
+    }
+}

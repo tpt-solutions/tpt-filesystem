@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name: License Audit
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # Quarterly re-audit for upstream license changes (SPEC.md section 2).
+    - cron: "0 6 1 */3 *"
+
+jobs:
+  license-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: Check licenses
+        run: cargo deny check licenses

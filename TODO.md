@@ -1,0 +1,170 @@
+# tpt-filesystem TODO
+
+TPT Solutions · License: `MIT OR Apache-2.0` · Spec: [SPEC.md](SPEC.md) (v1.1)
+
+Tick items as you go (`- [x]`). Decisions already made: dual license; deps must be MIT-electable; SHA-256 instead of Blake3; tpt-proof via git dependency; Linux FUSE mounting first (core builds on Linux/macOS/Windows); GitHub + Actions.
+
+Status key: `[x]` done · `[ ]` open · *(publishing)* excluded from this pass · *(blocked: …)* waiting on a named input
+
+## Open questions / blockers
+- [ ] tpt-proof git URL, branch/tag, and minimum version
+- [ ] GitHub org/repo name and visibility *(publishing)*
+- [ ] Minimum supported Rust version (MSRV); edition 2024 is set, `rust-version` is not
+- [ ] Confirm `zstd` crate / bundled libzstd licensing is acceptable (BSD elected)
+- [ ] Verify every SPDX string in SPEC.md section 17 against crate metadata (needed before adding deps)
+- [ ] Security contact address for SECURITY.md (placeholder in file)
+- [ ] Code of conduct contact address for CODE_OF_CONDUCT.md (placeholder in file)
+
+## Phase 0 – Project setup & legal
+- [x] `git init` (local repository, no commits yet)
+- [ ] Create GitHub repository under TPT Solutions *(publishing)*
+- [x] `LICENSE-MIT` (copyright TPT Solutions, 2026)
+- [x] `LICENSE-APACHE` (Apache-2.0 text, fetched from apache.org)
+- [x] `NOTICE` file (TPT Solutions)
+- [x] SPDX header `MIT OR Apache-2.0` convention + CI check (`.github/workflows/ci.yml`, `spdx-headers` job)
+- [x] Root `Cargo.toml` workspace; `license = "MIT OR Apache-2.0"`, `authors`/`repository`
+- [x] `rust-toolchain.toml`, `rustfmt.toml`, clippy config (lints in workspace `Cargo.toml`)
+- [x] `README.md` (overview, build, license section with standard dual-license wording)
+- [x] `CONTRIBUTING.md` (inbound = outbound dual license, DCO sign-off policy)
+- [x] `SECURITY.md` (vulnerability reporting; contact is a placeholder)
+- [x] `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1 by reference; contact is a placeholder)
+- [x] `DEPENDENCIES.md` (crate, SPDX, elected license)
+- [x] `deny.toml` (allow MIT only; GPL/AGPL/CDDL implicitly denied; bans warn)
+- [x] CI: build + test matrix (Linux, macOS, Windows) — written; not yet run on GitHub
+- [x] CI: `cargo fmt --check`, `cargo clippy -D warnings` — written; passes locally
+- [x] CI: `cargo deny check licenses` (`.github/workflows/license-check.yml`) — passes locally
+- [ ] CI: tpt-proof verification job *(blocked: needs tpt-proof git URL)*
+- [ ] Add tpt-proof as git dependency; smoke-test a trivial proof *(blocked: needs tpt-proof git URL)*
+- [x] Issue/PR templates (`.github/ISSUE_TEMPLATE/`, `.github/PULL_REQUEST_TEMPLATE.md`)
+- [ ] Branch protection *(publishing)*
+- [x] Quarterly dependency re-audit (cron schedule in `license-check.yml`)
+
+## Phase 0.5 – Spec review sign-off (SPEC.md v1.1)
+Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the owner's instruction to decide formats first; revisit any that do not match intent.
+- [x] Review each change in SPEC.md Appendix A
+- [x] Remove B-Tree `parent_ptr` (path stack instead) – accepted (Appendix A #3)
+- [x] Superblock exactly 4096 bytes + A/B selection rule – accepted (Appendix A #4, B12)
+- [x] 32-byte checksum convention (CRC32C / SHA-256) – accepted (Appendix A #5)
+- [x] Extent in blocks + checksum tree for data checksums – accepted (Appendix A #6)
+- [x] Root tree (tree of trees) design – accepted (Appendix A #7, B9)
+- [x] Intent log ordering and recovery – accepted (Appendix A #8)
+- [x] Decide per-subvolume vs global inode numbering – per-subvolume (B1)
+- [x] Decide directory hash function and htree layout – SipHash-2-4 keyed; hashed B-tree, no htree (B2, B3)
+- [x] Decide free-space tree representation and refcount (snapshot) tracking – extent B-tree; sparse refcount tree; O(1) snapshots (B4–B6)
+- [x] Decide endianness helpers and alignment rules for `layout.rs` – explicit LE accessors, no transmute (B7, B8)
+- [x] Tag spec v1.1 as frozen for format version 1 – frozen; breaking changes bump `version` (B10)
+
+## Phase 1 – Core foundation (`tpt-filesystem-core`, `tpt-filesystem-mkfs`)
+- [x] Crate skeleton: `tpt-filesystem-core`, `#![cfg_attr(not(feature = "std"), no_std)]`, `std` feature
+- [ ] Remaining feature flags (`sha256`, `lz4`, `zstd`) — add with their implementations
+- [x] `error.rs` error types
+- [~] `layout.rs` on-disk field accessors (explicit little-endian, no transmute, SPEC Appendix B7), size/offset unit tests — done for superblock, B-tree node header, intent-log magic; inode, directory entry, extent, and log entry layouts still to add
+- [x] `block.rs` `BlockDevice` trait; file-backed (`FileDevice`) and in-memory (`MemDevice`) implementations
+- [x] `checksum.rs` CRC-32C (default) and SHA-256 (optional, `sha256` feature, on by default) — check values and the FIPS "abc" and empty vectors tested; `mkfs --checksum sha256`; `sha2` audited (DEPENDENCIES.md, SPEC Appendix B21)
+- [x] `superblock.rs` parse/validate, redundant A/B copies, newest-valid selection (torn-copy fallback tested)
+- [~] `btree.rs` generic B-Tree (search, insert, delete, split) — done: get, insert with byte-balanced split, delete with root collapse, range, block walk. **Merge/rebalance on delete not done**: underfull nodes persist until empty; depth stays uniform
+- [~] `cow.rs` CoW node updates propagating to root; no in-place overwrite — implemented inside `btree.rs` (path copy) and `store.rs` (deferred frees); no separate `cow.rs` module
+- [~] `allocator.rs` extent-based free space manager and free-space tree — in-memory extent allocator with first fit and merge, double-free detection; free-space **tree is not persisted**, it is rebuilt at mount by walking reachable blocks
+- [x] Root tree (tree of trees) implementation — `store.rs` `get_tree` / `put_tree` over keys `(tree_id, subvolume)`
+- [~] `transaction.rs` begin/commit/abort, sequence numbers, atomic superblock switch — commit is in `store.rs` (flush, superblock write, deferred frees); no explicit `begin`/`abort` API yet
+- [~] `intent_log.rs` WAL, commit records, replay, checkpointing — done: `BlockStore::sync` logs node images and a commit record and flushes; mount replays committed transactions built on the current superblock; a full log forces a checkpoint; a damaged header discards the log. Covered by crash tests (synced data survives, torn commit discarded, no double replay). **Deviation (SPEC Appendix B13):** the log is linear, not circular, and does not store `write_ptr`/`commit_ptr`. The log is logged at node-image granularity, so it is not yet a per-operation log
+- [x] `inode.rs` inode record codec (128-byte header + inline data, whole-value checksum), inode table, per-subvolume inode-number counter (key 0)
+- [x] `directory.rs` in-tree SipHash-2-4 (checked against reference vectors), name rules, hashed directory tree with collision buckets, lookup/add/remove/list
+- [x] `volume.rs` subvolume API: `create_root`, `create`, `lookup`, `readdir`, `getattr`, `unlink`, `rmdir`, `sync`, `commit`. Covers duplicate, type, and name errors; empty-directory rule; inode numbers persisting across remount; large directories (200 entries) across splits
+- [x] `extent.rs` file-to-block mapping: per-subvolume extent tree keyed `(inode, block)`; `Volume::write` (copy-on-write, read-modify-write for partial blocks) and `Volume::read` (holes read as zeros, stops at EOF); unlink frees data blocks. Tests cover block-boundary I/O, partial overwrite, sparse reads, data surviving sync and remount without being overwritten, and no leaks across rewrite cycles
+- [ ] Extent coalescing (one block per extent now), truncate, and data checksums (checksum tree, Phase 3)
+- [ ] Hard links, rename, symlink targets, xattrs, and timestamp policy beyond caller-supplied `now`
+- [~] `mkfs`: format device/image, create empty trees, root directory — `mkfs.rs` `format()` creates the superblock and empty intent log; the root directory is created by `Volume::create_root` (not by `format`); `tpt-filesystem-mkfs` binary (`crates/tpt-filesystem-mkfs`) formats an image with a root directory; refuses to overwrite without `--force`; sizes take K/M/G suffixes. Its randomness is the process hash seed, not an OS CSPRNG (see the `random_array` doc comment)
+- [~] Block-size configurability (512 B – 64 KiB) tested — tested at 512, 1024, and 4096; 64 KiB not yet
+- [x] Tests: `tests/loopback.rs` (file-backed images) — remount at block sizes 1 KiB, 4 KiB and 64 KiB; mixed sync and commit; stable reopen; a full device reports `NoSpace`
+- [x] Tests: `tests/crash_recovery.rs` — a device that drops every write after a chosen count is swept across every write point of a six-step workload. Each crash point must mount and match a durable state (the last completed point, or the one in progress). **Limit:** whole-write loss only; torn writes inside one block are not modelled
+- [x] Tests: `tests/corruption.rs` — one damaged superblock copy is tolerated; both copies damaged is `NoValidSuperblock`; a damaged root-tree node fails mount; truncated devices fail; every sampled single-byte flip mounts or errors without panicking. - [ ] Proofs: `proofs/btree.rs` (balance), `proofs/cow.rs` (atomicity), `proofs/checksum.rs` *(blocked: needs tpt-proof)*
+- [ ] Layer 1 refined types for block indices/sizes/state machine *(blocked: needs tpt-proof)*
+- [ ] Layer 2 contracts on btree/allocator/checksum functions *(blocked: needs tpt-proof)*
+- [ ] Layer 4 runtime assertions in debug builds
+- [ ] Bounds-safety review; `#![forbid(unsafe_code)]` where possible, audit remaining `unsafe` (workspace currently `unsafe_code = "deny"`)
+
+## Phase 2 – POSIX & FUSE (`tpt-filesystem-posix`, `tpt-filesystem-fuse`)
+- [ ] `permissions.rs` UID/GID/mode checks
+- [ ] `acl.rs` POSIX ACLs
+- [ ] `xattr.rs` extended attributes (xattr tree)
+- [ ] `symlink.rs`, `hardlink.rs`, `special.rs` (devices, FIFOs, sockets)
+- [ ] Nanosecond timestamps (atime/mtime/ctime/btime)
+- [ ] File attributes (immutable, append-only, no-dump)
+- [ ] Sparse files; inline data for small files
+- [ ] Hash-based directory indexing
+- [ ] FUSE driver on `fuser`: lookup/getattr/read/write/create/mkdir/unlink/rmdir/rename/fsync/statfs/etc.
+- [ ] Mount options, unmount handling, `fsync` → intent log
+- [ ] POSIX conformance suite (pjdfstest / fstest) on Linux
+- [ ] Real-workload testing (build a kernel, git, database, VM images)
+- [ ] Tests: `tests/concurrent.rs`
+- [ ] Fine-grained per-node locking + lock hierarchy
+- [ ] Deadlock prevention (ordering, timeouts, detection)
+- [ ] Snapshot-isolation transactions
+- [ ] Proofs: `proofs/transaction.rs` (isolation) *(blocked: needs tpt-proof)*
+
+## Phase 3 – Data integrity (`tpt-filesystem-scrub`, `tpt-filesystem-fsck`)
+- [x] Per-block data checksums via checksum tree — CRC32C per physical block, recorded on every data write, verified on every read, removed when the block is freed (SPEC Appendix B19). Crash sweep and corruption tests cover it: a flipped data byte now fails the read with `ChecksumMismatch`. SHA-256 values are also supported (SPEC Appendix B21). **Not done:** verification at mount; `Volume::read` surfaces the error but does not repair
+- [ ] `snapshot.rs` read-only snapshots
+- [ ] Read-write snapshots
+- [ ] Block reference counting and snapshot deletion
+- [ ] Snapshot space accounting + `snapshot list`
+- [ ] `subvolume.rs` create/delete/snapshot/list, separate mount
+- [~] `tpt-filesystem-scrub` tool — done: `scrub::scrub` walks every reachable tree node and reads every mapped data block through its checksum, collecting all failures; `Volume::scrub` exposes it; the `crates/tpt-filesystem-scrub` command exits 0/2/1 and prints each damaged block. Tests: clean image, damaged data reported with the scrub continuing, CLI exit codes. **Not done:** the background daemon and I/O priority; scrub status is not yet written to the superblock; metadata corruption that appears after mount is not tested (the test device cannot change under a mounted volume)
+- [ ] Self-healing from mirrors/snapshots; repair logging
+- [ ] `tpt-filesystem-fsck`: `checker.rs` (superblocks, B-Trees, extents, inodes, checksums)
+- [ ] fsck `repair.rs` (rebuild trees, `/lost+found`, clear extents, fix link counts, rebuild free-space tree)
+- [ ] fsck read-only default; explicit repair flag; repair log
+- [ ] Intent log corruption handling (truncate / clear)
+
+## Phase 4 – Performance (`tpt-filesystem-bench`)
+- [ ] `compression.rs` LZ4 and Zstd; per-file / per-subvolume / per-block
+- [ ] `cache.rs` B-Tree node cache (LRU, 256 MiB default)
+- [ ] Extent cache (per-inode, 64 entries default)
+- [ ] Page cache coherency and invalidation on commit
+- [ ] Read-ahead and B-Tree sibling prefetch
+- [ ] Delayed allocation
+- [ ] Write coalescing
+- [ ] Flash/NVMe tuning: erase-block alignment, TRIM, write-amplification measurement
+- [ ] `tpt-filesystem-bench` suite; baselines vs ext4/Btrfs/ZFS
+- [ ] Performance regression tracking in CI
+
+## Phase 5 – Advanced features (`tpt-filesystem-manage`)
+- [ ] Multi-device pooling: linear, striped, mirrored, RAID-like
+- [ ] Device add/remove/replace/list; failure handling
+- [ ] Quota tree; user/group/subvolume quotas; enforce at allocation
+- [ ] `tpt-fs quota enable/set/query/report`
+- [ ] Send/receive (full + incremental)
+- [ ] Online grow; offline shrink
+- [ ] Reflinks (shared extents)
+- [ ] Defrag tool
+- [ ] `tpt-fs` management CLI unification (snapshot/subvolume/device/quota)
+- [ ] JSON output for tooling
+
+## Phase 6 – Linux kernel module (separate repo `tpt-filesystem-linux`, GPLv2)
+- [ ] Create repository; GPLv2 license; clear notice that the core is MIT OR Apache-2.0 *(publishing)*
+- [ ] Stable C-compatible FFI boundary in core (no kernel knowledge)
+- [ ] VFS operations (read_inode, write_inode, lookup, create, mkdir, unlink, rmdir, rename, read, write, fsync, statfs)
+- [ ] Page cache: readpage(s), writepage(s)
+- [ ] ioctls (snapshot, subvolume, scrub, defrag, compress)
+- [ ] Performance optimization
+- [ ] Stress testing (xfstests)
+
+## Phase 7 – Production hardening
+- [ ] Fuzzing (on-disk parsers, B-Tree, intent log)
+- [ ] Fault injection (I/O errors, torn writes, power loss)
+- [ ] Long-running stability tests
+- [ ] Documentation: user guide, admin guide, man pages, architecture docs
+- [ ] Clear error messages and helpful CLI output
+- [ ] Bug bounty program
+- [ ] Community beta testing
+- [ ] Release process, versioning, changelog, crates.io publishing *(publishing)*
+
+## Success criteria (SPEC.md section 20)
+- [ ] Feature parity with ext4/Btrfs/ZFS for common workloads
+- [ ] Crash safety proven via tpt-proof
+- [ ] Dual-licensed with no GPL/CDDL dependencies (CI-enforced)
+- [ ] Matches or beats ext4 on common workloads
+- [ ] Passes extensive fuzzing and stress tests
+- [ ] Usable docs and tools
+- [ ] Real-world deployments

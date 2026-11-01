@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "tpt-filesystem-core"
+description = "Core no_std library for the tpt-filesystem Copy-on-Write filesystem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sha2 = { version = "0.10", default-features = false, optional = true }
+
+[features]
+default = ["std", "sha256"]
+std = []
+# SHA-256 checksums (SPEC.md Appendix B21). Disable for a build without the sha2 crate.
+sha256 = ["dep:sha2"]

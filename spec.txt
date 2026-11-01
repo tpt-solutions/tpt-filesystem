@@ -1,0 +1,872 @@
+tpt-filesystem Comprehensive Design Specification (Final)
+1. Purpose and Vision
+tpt-filesystem is a modern, general-purpose, Copy-on-Write (CoW) filesystem designed to achieve full feature parity with ext4, Btrfs, and ZFS while providing:
+Mathematical Correctness: Core data structures are formally verified using tpt-proof
+Legal Freedom: Pure MIT-licensed codebase with no GPL/CDDL dependencies, enabling use in proprietary, commercial, and embedded systems
+Crash Safety: Copy-on-Write architecture with intent log guarantees atomic updates and fsync() durability
+Data Integrity: End-to-end checksums detect and repair silent data corruption
+Modern Architecture: Optimized for flash storage (SSD, NVMe, eMMC) while supporting traditional block devices
+Simplicity: Cleaner mental model than Btrfs, more modern than ext4
+2. Licensing Architecture (Pure MIT)
+Core Principle
+Every line of code in this repository is MIT-licensed. There is no GPL, no Apache-2.0-only, no CDDL. This applies to all crates, all dependencies, all transitive dependencies.
+License Coverage
+Repository License: MIT
+All Crates: MIT (each has its own LICENSE file)
+Dependencies: MIT-only or dual-licensed (MIT/Apache-2.0, we elect MIT)
+Restrictions: No GPL, no Apache-2.0-only, no CDDL, no patent retaliation clauses
+Linux Kernel Integration Strategy
+The Linux kernel is GPLv2, which creates a licensing conflict. We solve this with repository separation:
+Main Repository: tpt-filesystem (this repository)
+License: Pure MIT
+Contents: Core filesystem, POSIX layer, FUSE driver, all tools
+Dependencies: Pure MIT (or MIT-electable dual licenses)
+No GPLv2 code whatsoever
+Separate Repository: tpt-filesystem-linux
+License: GPLv2 (required for Linux kernel modules)
+Contents: Thin kernel module that wraps the MIT-licensed core
+Dependencies: Can use GPLv2-compatible crates
+Legally isolated from the main repository
+Why This Works
+The core filesystem remains pure MIT. Anyone can use it in any context — proprietary, commercial, open-source — without GPL concerns.
+The kernel module is a thin wrapper. It translates Linux VFS calls into calls to the MIT-licensed core. The core has zero knowledge of Linux kernel APIs.
+Legal isolation is clear. The two repositories are separate. The main repo has no GPLv2 code. The kernel module repo is explicitly GPLv2.
+This is the same pattern used by ZFS on Linux. ZFS is CDDL (in the main repo), the kernel module is GPLv2 (in a separate repo). The legal boundary is clear and well-established.
+Dependency Audit Process
+Before adding any dependency, run cargo tree --license and audit all transitive dependencies
+Manually verify each dependency's LICENSE file
+Maintain DEPENDENCIES.md listing every dependency and its license
+CI pipeline fails if any forbidden license is detected
+Quarterly re-audit to catch license changes in upstream crates
+3. Feature Parity Matrix
+Tier 1: Core Features (Non-Negotiable)
+Feature
+Implementation
+Copy-on-Write
+All metadata and data updates write to new blocks; old blocks freed after transaction commit
+B-Tree Metadata
+Four core trees: directory, inode, extent, free space
+Extent-Based Allocation
+Contiguous block ranges tracked as extents; reduces metadata overhead 90%+
+Per-Block Checksums
+CRC32C or Blake3 checksums for all metadata and data blocks
+Intent Log (WAL)
+Write-ahead log for synchronous writes; guarantees fsync() durability
+Full POSIX Compliance
+UID/GID, modes, ACLs, xattrs, hardlinks, symlinks, special files
+Snapshots
+Read-only and read-write; instant creation via CoW root pointer copy
+Subvolumes
+Independent filesystem namespaces; can be mounted separately
+Fine-Grained Locking
+Per-B-Tree-node locking; no global filesystem lock
+Multi-Level Caching
+B-Tree node cache, extent cache, page cache integration
+Scrubbing & Self-Healing
+Background scrub detects corruption; automatic repair from redundant copies
+Delayed Allocation
+Blocks allocated at writeback time for optimal layout
+Write Coalescing
+Small writes merged into sequential I/O
+FUSE Driver
+Primary Linux integration; full POSIX semantics via userspace filesystem
+Complete Tooling
+mkfs, fsck, scrub, defrag, resize, snapshot management
+Tier 2: Advanced Features (Expected)
+Feature
+Implementation
+Compression
+Per-file or per-block; algorithms: zstd, lz4, none
+Send/Receive
+Efficient incremental backup and replication between filesystems
+Quotas
+Per-user, per-group, per-subvolume; enforced at allocation time
+Reflinks
+Copy-on-write file cloning; zero-copy duplicate files
+Online Resize
+Grow filesystem without unmounting; shrink with offline operation
+Multi-Device Support
+Pool multiple block devices; striping, mirroring, RAID-like redundancy
+High-Resolution Timestamps
+Nanosecond precision (64-bit Unix time)
+File Attributes
+Immutable, append-only, no-dump, compressed flags
+Directory Indexing
+Hash-based directory lookup; O(1) average case for large directories
+Sparse Files
+Efficient handling of files with large zero-filled regions
+Tier 3: Competitive Advantages (Unique Selling Points)
+Feature
+Why It Matters
+Formally Verified Core
+Mathematical proof of B-Tree balance, CoW atomicity, bounds safety via tpt-proof
+Pure MIT Licensing
+Can be embedded in proprietary products; no GPL/CDDL restrictions
+Simpler Architecture
+Fewer moving parts than Btrfs; easier to understand and debug
+Stronger Crash Safety
+Intent log + CoW provides stronger guarantees than ext4 journaling
+Modern Rust Codebase
+Memory-safe, auditable, maintainable; no C/C++ memory bugs
+Better Flash Optimization
+Native erase-block alignment; prevents write amplification
+4. On-Disk Format
+Block Size
+Default: 4096 bytes (4KB)
+Configurable: 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536 bytes
+Constraint: Must be power of 2, >= 512
+Superblock Layout (Blocks 0-1, Redundant)
+
+Offset  Size    Field                          Description
+0       8       magic                          0x5450544653000000 ("TPTFS\0\0\0")
+8       4       version                        Filesystem version (1)
+12      4       block_size                     Block size in bytes
+16      8       total_blocks                   Total blocks in filesystem
+24      8       root_tree_ptr                  Block pointer to root B-Tree
+32      8       free_space_tree_ptr            Block pointer to free space tree
+40      8       checksum_tree_ptr              Block pointer to checksum tree
+48      8       intent_log_ptr                 Block pointer to intent log
+56      8       transaction_seq                Current transaction sequence number
+64      32      uuid                           Filesystem UUID
+96      64      label                          Filesystem label (UTF-8, null-padded)
+160     8       creation_time                  Creation timestamp (nanoseconds)
+168     8       last_mount_time                Last mount timestamp
+176     4       mount_count                    Number of mounts
+180     4       max_mount_count                Max mounts before check (0 = unlimited)
+184     8       bytes_written                  Total bytes written (for wear leveling)
+192     4       compression_algorithm          Default compression (0=none, 1=lz4, 2=zstd)
+196     4       checksum_algorithm             Checksum algorithm (0=CRC32C, 1=Blake3)
+200     4       features_compat                Compatible feature flags
+204     4       features_incompat              Incompatible feature flags
+208     4       features_ro_compat             Read-only compatible feature flags
+212     4       creator_os                     Creator OS (0=Linux, 1=Other)
+216     8       subvolume_tree_ptr             Block pointer to subvolume tree
+224     8       quota_tree_ptr                 Block pointer to quota tree
+232     4072    reserved                       Reserved for future use
+4096    (next block)
+
+B-Tree Node Layout
+
+Offset  Size    Field                          Description
+0       8       magic                          0x4254524545000000 ("BTREE\0\0\0")
+8       4       level                          Tree level (0=leaf, >0=internal)
+12      4       num_keys                       Number of keys in this node
+16      8       parent_ptr                     Block pointer to parent node (0 if root)
+24      8       transaction_seq                Transaction when last modified
+32      32      checksum                       Checksum of entire node
+64      8       tree_type                      Tree identifier (dir, inode, extent, etc.)
+72      ...     keys[]                         Sorted array of keys
+...     ...     values[]                       Array of values (pointers or data)
+...     8       footer_magic                   0x464F4F5445520000 ("FOOTER\0\0")
+
+Extent Layout (Stored in Extent Tree)
+
+Offset  Size    Field                          Description
+0       8       logical_offset                 Logical offset in file (bytes)
+8       8       physical_block                 Starting physical block
+16      8       length                         Length in blocks
+24      4       flags                          Flags (compressed, unwritten, etc.)
+28      4       checksum                       Checksum of data (if not compressed)
+
+Intent Log Layout (Circular Buffer)
+
+Offset  Size    Field                          Description
+0       8       magic                          0x494E544C4F470000 ("INTLOG\0\0")
+8       8       start_seq                      First valid transaction sequence
+16      8       end_seq                        Last valid transaction sequence
+24      8       write_ptr                      Current write position
+32      8       commit_ptr                     Last committed position
+40      4       checksum_algorithm             Checksum algorithm
+44      4       reserved                       Reserved
+48      ...     log_entries[]                  Array of log entries
+
+Log Entry Layout
+
+Offset  Size    Field                          Description
+0       8       transaction_seq                Transaction sequence number
+8       4       entry_type                     Type (metadata, data, commit)
+12      4       block_count                    Number of blocks in this entry
+16      8       target_block                   Target block address
+24      4       checksum                       Checksum of data
+28      4       data_length                    Length of data in bytes
+32      ...     data[]                         Raw block data
+
+Directory Entry Layout (Stored in Directory Tree)
+
+Offset  Size    Field                          Description
+0       8       inode_number                   Inode number
+8       2       name_length                    Length of filename
+10      1       file_type                      File type (regular, dir, symlink, etc.)
+11      1       flags                          Flags (hidden, system, etc.)
+12      ...     name[]                         Filename (UTF-8, not null-terminated)
+
+Inode Layout (Stored in Inode Tree)
+
+Offset  Size    Field                          Description
+0       8       inode_number                   Inode number
+8       4       mode                           File mode (permissions + type)
+12      4       nlink                          Number of hard links
+16      4       uid                            Owner user ID
+20      4       gid                            Owner group ID
+24      8       size                           File size in bytes
+32      8       blocks                         Number of blocks allocated
+40      8       atime                          Access time (nanoseconds)
+48      8       mtime                          Modification time (nanoseconds)
+56      8       ctime                          Change time (nanoseconds)
+64      8       btime                          Birth/creation time (nanoseconds)
+72      8       extent_tree_ptr                Block pointer to extent tree root
+80      8       xattr_tree_ptr                 Block pointer to xattr tree (0 if none)
+88      4       flags                          File flags (immutable, append-only, etc.)
+92      4       generation                     Generation number (for NFS)
+96      8       checksum                       Checksum of inode metadata
+104     ...     inline_data[]                  Inline data (if file < 1 block)
+
+5. Transaction Model
+Copy-on-Write Semantics
+The Golden Rule: No existing block is ever overwritten until it is no longer referenced by any active transaction.
+Write Sequence:
+Allocate new blocks for data/metadata
+Write data to new blocks
+Create new B-Tree nodes pointing to new blocks
+Update parent B-Tree nodes (CoW propagates up to root)
+Write new root pointer to superblock
+Mark old blocks as free (in next transaction)
+Crash Safety:
+If crash occurs before step 5: Old data remains valid
+If crash occurs after step 5: New data is valid
+No intermediate state is ever visible
+Intent Log (Write-Ahead Log)
+Purpose: Guarantee durability of synchronous writes (fsync())
+Write Sequence for fsync():
+Write data blocks to final location
+Write metadata updates to intent log
+Write commit record to intent log
+Flush intent log to disk
+Return success to application
+Recovery After Crash:
+Read intent log
+Find last valid commit record
+Replay all entries up to commit
+Truncate intent log
+Resume normal operation
+Log Management:
+Circular buffer with fixed size (default 128MB)
+Checkpointing: Periodically flush CoW updates and clear log
+Log full condition: Force checkpoint before accepting new writes
+6. Concurrency Model
+Locking Strategy
+Granularity: Per-B-Tree-node locks (not global filesystem lock)
+Lock Types:
+Read Lock: Multiple readers allowed; blocks writes
+Write Lock: Exclusive; blocks all other access
+Intent Lock: Prevents new readers; waits for existing readers to finish
+Lock Hierarchy (prevents deadlocks):
+Superblock lock
+Root B-Tree node lock
+Child B-Tree node locks (in sorted order)
+Inode locks
+Extent locks
+Locking Protocol:
+Always acquire locks in hierarchy order
+Never hold multiple write locks on same tree path
+Use lock escalation for bulk operations
+Transaction Isolation
+Isolation Level: Snapshot isolation (like MVCC in databases)
+Mechanism:
+Each transaction gets a consistent snapshot of the filesystem
+Transactions see their own writes + committed writes from other transactions
+No dirty reads, no non-repeatable reads, no phantom reads
+Implementation:
+Transaction ID assigned at start
+All reads check transaction visibility
+Writes create new versions with transaction ID
+Deadlock Prevention
+Strategies:
+Lock Ordering: Always acquire locks in defined hierarchy
+Lock Timeout: Abort transaction if lock not acquired within timeout
+Deadlock Detection: Periodic check for circular wait conditions
+Optimistic Concurrency: Retry on conflict instead of holding locks
+7. Caching Model
+Cache Layers
+Layer 1: B-Tree Node Cache
+What: Recently accessed B-Tree nodes
+Size: Configurable (default 256MB)
+Eviction: LRU (Least Recently Used)
+Invalidation: On CoW update, old version marked invalid
+Layer 2: Extent Cache
+What: Mapping of logical file offsets to physical blocks
+Size: Per-inode, configurable (default 64 entries per file)
+Eviction: LRU
+Invalidation: On file modification
+Layer 3: Page Cache Integration
+What: OS page cache for file data (via FUSE or kernel module)
+Size: Managed by OS
+Eviction: OS's page reclaim algorithm
+Invalidation: On CoW update, corresponding pages invalidated
+Cache Coherency
+CoW Cache Invalidation:
+Transaction commits with new root pointer
+Invalidate all cached B-Tree nodes from old transaction
+Invalidate all cached extents from modified inodes
+Invalidate corresponding pages in page cache
+Multi-Threaded Access:
+Cache protected by fine-grained locks (per-cache-bucket)
+Read operations: Lock bucket, check validity, return cached data
+Write operations: Lock bucket, update cache, unlock
+Prefetching
+Read-Ahead:
+Sequential read detection: If last N reads were sequential, prefetch next M blocks
+Configurable read-ahead window (default 128KB)
+Disabled for random I/O patterns
+B-Tree Prefetch:
+When accessing leaf node, prefetch sibling nodes
+Reduces latency for range queries
+8. Data Integrity
+Checksum Algorithm
+Default: CRC32C (fast, good error detection)
+Optional: Blake3 (cryptographic strength, slower)
+Checksum Coverage:
+All metadata blocks (B-Tree nodes, inodes, directory entries)
+All data blocks (unless compressed)
+Superblock (redundant copies)
+Intent log entries
+Checksum Storage:
+Metadata: Stored in block header
+Data: Stored in extent metadata (separate from data)
+Superblock: Stored in superblock itself
+Scrubbing
+Purpose: Detect and repair silent data corruption (bit rot)
+Scrub Algorithm:
+Read all blocks (metadata + data)
+Verify checksums
+If corruption detected:
+If redundant copy exists (mirror, RAID): Repair from redundant copy
+If snapshot exists: Repair from snapshot
+Otherwise: Report unrepairable corruption
+Update scrub status (last scrub time, errors found)
+Scrub Scheduling:
+Manual: tpt-fs scrub /mount/point
+Automatic: Background scrub (configurable interval, default 30 days)
+Priority: Low I/O priority to avoid impacting normal operations
+Self-Healing
+Automatic Repair:
+Enabled by default if redundancy exists (mirrors, RAID, snapshots)
+Repair happens during scrub or on-demand when corruption detected
+Repair logged for administrator review
+Repair Limitations:
+Cannot repair if no redundant copy exists
+Cannot repair if all redundant copies corrupted
+Reports unrepairable corruption to system log
+9. Snapshots and Subvolumes
+Snapshots
+Types:
+Read-Only Snapshot: Immutable point-in-time copy
+Read-Write Snapshot: Writable copy (uses CoW for divergence)
+Creation:
+Copy root B-Tree pointer to snapshot metadata
+Increment reference count on all blocks in tree
+Mark snapshot as active
+Return immediately (no data copied)
+Deletion:
+Decrement reference count on all blocks in snapshot
+Blocks with zero references marked as free
+Free space updated in next transaction
+Space Accounting:
+Shared blocks: Counted once (toward original filesystem)
+Snapshot-only blocks: Counted toward snapshot
+Tool: tpt-fs snapshot list shows space usage per snapshot
+Subvolumes
+Purpose: Independent filesystem namespaces within one volume
+Characteristics:
+Each subvolume has own root B-Tree
+Can be mounted separately
+Can have own snapshots
+Can have own quotas
+Share same physical storage pool
+Operations:
+Create: tpt-fs subvolume create /mount/point/subvol
+Delete: tpt-fs subvolume delete /mount/point/subvol
+Snapshot: tpt-fs subvolume snapshot /source /dest
+List: tpt-fs subvolume list /mount/point
+10. Compression
+Algorithms
+Supported:
+None: No compression (default)
+LZ4: Fast compression, moderate ratio (good for performance-sensitive workloads)
+Zstd: High compression ratio, configurable level (good for space-sensitive workloads)
+Granularity:
+Per-File: Set compression at file creation
+Per-Subvolume: Default compression for all files in subvolume
+Per-Block: Each block compressed independently (allows partial reads)
+Implementation:
+Compress data before writing to disk
+Store compression flag in extent metadata
+Decompress on read
+Checksum computed on compressed data
+Performance Considerations:
+Compression adds CPU overhead
+Reduces I/O (fewer blocks to read/write)
+Net benefit depends on workload (CPU-bound vs I/O-bound)
+11. Multi-Device Support
+Device Pooling
+Concept: Multiple block devices treated as single storage pool
+Allocation Strategies:
+Linear: Fill devices in order
+Striped: Distribute blocks across devices (RAID-0 like)
+Mirrored: Duplicate blocks on multiple devices (RAID-1 like)
+RAID-like: Custom redundancy (similar to ZFS RAID-Z)
+Device Management:
+Add device: tpt-fs device add /mount/point /dev/sdX
+Remove device: tpt-fs device remove /mount/point /dev/sdX (requires data migration)
+Replace device: tpt-fs device replace /mount/point /dev/sdX /dev/sdY
+List devices: tpt-fs device list /mount/point
+Failure Handling:
+Device failure detected via I/O errors
+If redundancy exists: Continue operation, mark device as failed
+If no redundancy: Filesystem becomes read-only
+Recovery: Replace failed device, rebuild from redundancy
+12. Quotas
+Quota Types
+User Quotas: Limit space/inodes per user
+Group Quotas: Limit space/inodes per group
+Subvolume Quotas: Limit space/inodes per subvolume
+Quota Enforcement:
+Checked at allocation time
+Operation fails if quota exceeded
+Root user exempt from quotas (configurable)
+Quota Accounting:
+Space: Bytes allocated (including metadata)
+Inodes: Number of files/directories
+Reference counting: Shared blocks counted once per quota group
+Quota Management:
+Enable: tpt-fs quota enable /mount/point
+Set limit: tpt-fs quota set user 1000 10G /mount/point
+Query: tpt-fs quota query user 1000 /mount/point
+Report: tpt-fs quota report /mount/point
+13. Linux Integration
+Primary Integration: FUSE Driver
+What: A FUSE (Filesystem in Userspace) driver that provides full POSIX semantics.
+License: MIT (in the main tpt-filesystem repository)
+Advantages:
+No kernel module required
+Works on any Linux system with FUSE support
+Easy to develop and debug
+Pure MIT, no GPL concerns
+Sufficient performance for most workloads
+Disadvantages:
+Performance overhead (userspace context switches)
+Not suitable for extreme high-performance workloads
+Requires FUSE to be available
+Implementation:
+Uses the fuser crate (MIT-licensed) for FUSE integration
+Translates FUSE operations to tpt-filesystem-core API calls
+Integrates with Linux page cache via FUSE's cache management
+Secondary Integration: Kernel Module (Separate Repository)
+What: A Linux kernel module that provides native VFS integration for maximum performance.
+Repository: tpt-filesystem-linux (separate from tpt-filesystem)
+License: GPLv2 (required for Linux kernel modules)
+Architecture:
+
+┌─────────────────────────────────────────┐
+│         Linux Kernel (GPLv2)            │
+│    ┌──────────────────────────────┐    │
+│    │  tpt-filesystem-linux        │    │
+│    │  (GPLv2 kernel module)       │    │
+│    │  - VFS integration           │    │
+│    │  - Page cache management     │    │
+│    │  - ioctl handlers            │    │
+│    └────────────┬─────────────────┘    │
+└─────────────────┼───────────────────────┘
+                  │ FFI boundary (stable API)
+                  ↓
+┌─────────────────────────────────────────┐
+│  tpt-filesystem-core (MIT, no_std)      │
+│  - B-Tree operations                    │
+│  - CoW transactions                     │
+│  - Extent allocation                    │
+│  - Zero-copy parsing                    │
+└─────────────────────────────────────────┘
+
+Isolation Rules:
+The kernel module is in a separate repository with its own Cargo.toml and GPLv2 license
+The main tpt-filesystem repository has zero GPLv2 code
+The kernel module calls the MIT-licensed core via a stable FFI boundary
+The core library has zero knowledge of Linux kernel APIs
+The core library can be compiled and tested on any platform without Linux kernel headers
+Legal Effect:
+The main tpt-filesystem repository is pure MIT
+Only the separate tpt-filesystem-linux repository is GPLv2
+Users who don't need kernel integration can use the main repo without any GPL concerns
+Users who need kernel integration use the separate repo and accept GPLv2 for the kernel module
+VFS Integration (Kernel Module)
+Required Operations:
+read_inode: Load inode from disk
+write_inode: Write inode to disk
+lookup: Find directory entry
+create: Create new file
+mkdir: Create new directory
+unlink: Remove file
+rmdir: Remove directory
+rename: Rename file/directory
+read: Read file data
+write: Write file data
+fsync: Flush data to disk
+statfs: Get filesystem statistics
+Page Cache Integration:
+readpage: Read single page from disk
+readpages: Read multiple pages (read-ahead)
+writepage: Write single page to disk
+writepages: Write multiple pages (writeback)
+ioctl Interface (Kernel Module)
+Custom Commands:
+TPT_IOC_SNAPSHOT_CREATE: Create snapshot
+TPT_IOC_SNAPSHOT_DELETE: Delete snapshot
+TPT_IOC_SUBVOLUME_CREATE: Create subvolume
+TPT_IOC_SCRUB_START: Start scrub
+TPT_IOC_SCRUB_STATUS: Get scrub status
+TPT_IOC_DEFRAG: Defragment file
+TPT_IOC_COMPRESS: Set compression on file
+14. Verification Strategy (Using tpt-proof)
+Integration with tpt-proof
+tpt-filesystem is the primary customer of tpt-proof. All critical invariants are verified using the four-layer verification framework:
+Layer 1: Type-Level Specifications
+What: Refined types for block indices, sizes, and state machines.
+Examples:
+
+#[refined(value < total_blocks)]
+struct BlockIndex { value: usize, total_blocks: usize }
+
+#[state_machine(Unmounted, Mounted, ReadOnly)]
+struct FileSystem { state: PhantomData<CurrentState> }
+
+Coverage: All block indices, file sizes, transaction IDs, state machines.
+Layer 2: Contract-Based Verification
+What: Function-level contracts verified automatically via SMT.
+Examples:
+
+#[requires(tree.is_balanced())]
+#[ensures(|result| result.is_ok() ==> tree.is_balanced())]
+fn insert(tree: &mut BTree, key: Key, value: Value) -> Result<()> {
+    #[invariant(node.keys.len() <= MAX_KEYS)]
+    for node in path.iter_mut() { ... }
+}
+
+Coverage: Most functions in the core library. B-Tree operations, extent allocation, checksum verification.
+Layer 3: Interactive Proofs
+What: Manual proofs for the hardest invariants.
+Examples:
+
+#[theorem]
+fn cow_atomicity() {
+    show("After any crash during tx.commit(), fs is consistent") {
+        by {
+            case_split(crash_point());
+            apply(lemma::cow_never_overwrites());
+            apply(lemma::superblock_update_is_atomic());
+        }
+    }
+}
+
+Coverage: B-Tree rebalancing correctness, CoW transaction atomicity, transaction isolation, concurrent access safety.
+Layer 4: Runtime Verification
+What: Runtime assertions in debug builds.
+Examples:
+
+#[runtime_check(tree.is_balanced())]
+fn debug_assert_balance(tree: &BTree) { ... }
+
+Coverage: Debugging, testing, catching bugs in unverified code paths.
+What We Prove
+B-Tree Balance: Insert/delete operations maintain B-Tree invariants
+CoW Atomicity: Transaction sequence cannot leave filesystem in inconsistent state
+Bounds Safety: All array accesses within bounds
+Checksum Correctness: Checksum verification detects corruption
+Transaction Isolation: Concurrent transactions maintain consistency
+Extent Allocation: No overlapping extents, no double allocation
+Verification Workflow
+Developer writes code with tpt-proof annotations
+tpt-proof CLI runs verification
+Results: Verified, Unverified, Failed, or Timeout
+Failed verifications produce counterexamples
+Developer fixes code or adds proof hints
+Repeat until all critical invariants verified
+15. Error Recovery
+Corruption Detection
+Methods:
+Checksum mismatch on read
+Invalid magic numbers
+Invalid block pointers
+B-Tree structure violations
+Recovery Strategies
+Metadata Corruption:
+If redundant copy exists (superblock, B-Tree node): Use redundant copy
+If snapshot exists: Restore from snapshot
+Otherwise: Run tpt-fs fsck to rebuild
+Data Corruption:
+If redundant copy exists (mirror, RAID): Repair from redundant copy
+If snapshot exists: Repair from snapshot
+Otherwise: Report unrepairable corruption, zero out corrupted block
+Intent Log Corruption:
+If log entry checksum invalid: Truncate log at last valid entry
+If log header corrupted: Clear entire log, force full sync
+fsck Tool
+Purpose: Check and repair filesystem consistency
+Checks:
+Superblock consistency (redundant copies match)
+B-Tree structure (balance, valid pointers)
+Extent consistency (no overlaps, no gaps)
+Inode consistency (valid modes, link counts)
+Checksum verification (all blocks)
+Repairs:
+Rebuild B-Tree from valid data
+Reconnect orphaned inodes to /lost+found
+Clear invalid extents
+Fix link counts
+Rebuild free space tree
+Safety:
+Read-only mode by default
+Repair mode requires explicit flag
+All repairs logged
+Backup recommended before repair
+16. Crate Structure
+
+tpt-filesystem/
+├── Cargo.toml                    # Workspace root
+├── SPEC.md                       # This document
+├── README.md                     # Overview and quick start
+├── LICENSE-MIT                   # MIT license for entire repo
+├── DEPENDENCIES.md               # Dependency audit log
+├── deny.toml                     # cargo-deny configuration
+│
+├── crates/
+│   ├── tpt-filesystem-core/      # [CRATE 1] Core no_std library
+│   │   ├── Cargo.toml            # license = "MIT"
+│   │   ├── LICENSE               # MIT
+│   │   └── src/
+│   │       ├── lib.rs            # Public API
+│   │       ├── block.rs          # BlockDevice trait
+│   │       ├── superblock.rs     # Superblock parsing
+│   │       ├── btree.rs          # Generic B-Tree implementation
+│   │       ├── cow.rs            # Copy-on-Write transaction engine
+│   │       ├── allocator.rs      # Extent-based free space manager
+│   │       ├── directory.rs      # Directory tree operations
+│   │       ├── inode.rs          # Inode tree operations
+│   │       ├── extent.rs         # Extent tree and data I/O
+│   │       ├── checksum.rs       # Checksum computation/verification
+│   │       ├── intent_log.rs     # Write-ahead log
+│   │       ├── cache.rs          # Multi-level caching
+│   │       ├── transaction.rs    # Transaction management
+│   │       ├── snapshot.rs       # Snapshot operations
+│   │       ├── subvolume.rs      # Subvolume operations
+│   │       ├── compression.rs    # Compression/decompression
+│   │       ├── layout.rs         # Zero-copy on-disk structures
+│   │       └── error.rs          # Error types
+│   │
+│   ├── tpt-filesystem-posix/     # [CRATE 2] POSIX compatibility layer
+│   │   ├── Cargo.toml            # license = "MIT"
+│   │   ├── LICENSE               # MIT
+│   │   └── src/
+│   │       ├── lib.rs            # POSIX API wrapper
+│   │       ├── permissions.rs    # UID/GID/mode handling
+│   │       ├── acl.rs            # Access Control Lists
+│   │       ├── xattr.rs          # Extended attributes
+│   │       ├── symlink.rs        # Symbolic link support
+│   │       ├── hardlink.rs       # Hard link support
+│   │       └── special.rs        # Special files (devices, FIFOs, sockets)
+│   │
+│   ├── tpt-filesystem-fuse/      # [CRATE 3] FUSE driver (primary Linux integration)
+│   │   ├── Cargo.toml            # license = "MIT"
+│   │   ├── LICENSE               # MIT
+│   │   └── src/
+│   │       └── main.rs           # FUSE mount point
+│   │
+│   ├── tpt-filesystem-mkfs/      # [CRATE 4] Format tool
+│   │   ├── Cargo.toml            # license = "MIT"
+│   │   ├── LICENSE               # MIT
+│   │   └── src/
+│   │       └── main.rs           # Creates initial superblock and empty trees
+│   │
+│   ├── tpt-filesystem-fsck/      # [CRATE 5] Check/repair tool
+│   │   ├── Cargo.toml            # license = "MIT"
+│   │   ├── LICENSE               # MIT
+│   │   └── src/
+│   │       ├── main.rs           # CLI entry point
+│   │       ├── checker.rs        # Invariant verification
+│   │       └── repair.rs         # Safe repair operations
+│   │
+│   ├── tpt-filesystem-scrub/     # [CRATE 6] Scrub tool
+│   │   ├── Cargo.toml            # license = "MIT"
+│   │   ├── LICENSE               # MIT
+│   │   └── src/
+│   │       └── main.rs           # Background scrub daemon
+│   │
+│   ├── tpt-filesystem-manage/    # [CRATE 7] Management tool
+│   │   ├── Cargo.toml            # license = "MIT"
+│   │   ├── LICENSE               # MIT
+│   │   └── src/
+│   │       └── main.rs           # Snapshot, subvolume, quota management
+│   │
+│   └── tpt-filesystem-bench/     # [CRATE 8] Benchmarking suite
+│       ├── Cargo.toml            # license = "MIT"
+│       ├── LICENSE               # MIT
+│       └── src/
+│           └── main.rs           # Performance tests
+│
+├── proofs/                       # Formal verification specs (using tpt-proof)
+│   ├── btree.rs                  # B-Tree balance proofs
+│   ├── cow.rs                    # CoW atomicity proofs
+│   ├── transaction.rs            # Transaction isolation proofs
+│   └── checksum.rs               # Checksum correctness proofs
+│
+└── tests/                        # Integration tests
+    ├── loopback.rs               # RAM disk tests
+    ├── corruption.rs             # Malformed disk image tests
+    ├── concurrent.rs             # Concurrent access tests
+    └── crash_recovery.rs         # Power failure simulation
+
+17. Dependency Audit
+Allowed Dependencies (MIT or MIT/Apache-2.0 dual, we elect MIT)
+Crate
+License
+Use
+zerocopy
+MIT/Apache-2.0
+Zero-copy parsing
+bytemuck
+MIT/Apache-2.0
+Safe transmutation
+bitflags
+MIT/Apache-2.0
+Bit flag types
+log
+MIT/Apache-2.0
+Logging facade
+spin
+MIT/Apache-2.0
+Synchronization primitives (no_std)
+fuser
+MIT
+FUSE userspace library
+clap
+MIT/Apache-2.0
+CLI argument parsing
+serde
+MIT/Apache-2.0
+Serialization
+serde_json
+MIT/Apache-2.0
+JSON output
+uuid
+MIT/Apache-2.0
+UUID generation
+chrono
+MIT/Apache-2.0
+Timestamp handling
+crc32c
+MIT/Apache-2.0
+CRC32C checksums
+blake3
+MIT/Apache-2.0
+Blake3 checksums (optional)
+lz4_flex
+MIT
+LZ4 compression
+zstd
+MIT
+Zstd compression
+rayon
+MIT/Apache-2.0
+Parallel processing
+tempfile
+MIT/Apache-2.0
+Test fixtures
+Forbidden Dependencies
+❌ Any crate that is Apache-2.0-only (no MIT option)
+❌ Any crate that is GPL-licensed
+❌ Any crate that is CDDL-licensed
+❌ Any crate with patent retaliation clauses incompatible with our use
+18. CI Enforcement
+License Checking
+
+# .github/workflows/license-check.yml
+name: License Audit
+on: [push, pull_request]
+
+jobs:
+  license-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cargo-deny
+        run: cargo install cargo-deny
+      - name: Check licenses
+        run: cargo deny check licenses
+
+cargo-deny Configuration
+
+# deny.toml
+[licenses]
+allow = ["MIT"]
+# Apache-2.0 is allowed only as part of dual-licensed crates (MIT/Apache-2.0)
+# where we elect MIT. Pure Apache-2.0-only crates are denied.
+deny = ["GPL-2.0", "GPL-3.0", "AGPL-3.0", "CDDL-1.0"]
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+
+19. Development Roadmap
+Phase 1: Core Foundation
+Implement tpt-filesystem-core with B-Tree, CoW, allocator
+Implement intent log for crash safety
+Implement basic checksums
+Build tpt-filesystem-mkfs to format drives
+Set up verification (using tpt-proof)
+Phase 2: POSIX & FUSE
+Implement tpt-filesystem-posix layer
+Build tpt-filesystem-fuse driver (primary Linux integration)
+Implement full POSIX compliance (permissions, ACLs, xattrs, links)
+Test on Linux desktop with real workloads
+Phase 3: Data Integrity
+Implement per-block checksums for data
+Build tpt-filesystem-scrub tool
+Implement self-healing from redundant copies
+Implement snapshots (read-only, then read-write)
+Implement subvolumes
+Phase 4: Performance
+Implement compression (LZ4, Zstd)
+Implement multi-level caching
+Implement delayed allocation and write coalescing
+Build tpt-filesystem-bench for performance testing
+Optimize for NVMe and flash storage
+Phase 5: Advanced Features
+Implement multi-device support (striping, mirroring)
+Implement quotas
+Implement send/receive for backup
+Implement online resize
+Implement reflinks
+Phase 6: Linux Kernel Module (Separate Repository)
+Create separate repository: tpt-filesystem-linux (GPLv2)
+Develop kernel module in the separate repository
+Integrate with Linux VFS via stable FFI to tpt-filesystem-core
+Implement page cache integration
+Performance optimization
+Stress testing
+Phase 7: Production Hardening
+Extensive fuzzing and fault injection
+Long-running stability tests
+Documentation, man pages, admin guides
+Bug bounty program
+Community beta testing
+20. Success Criteria
+tpt-filesystem is successful if:
+It achieves feature parity with ext4, Btrfs, and ZFS for common workloads
+It's genuinely crash-safe with mathematical guarantees via tpt-proof
+It's pure MIT with no GPL/CDDL dependencies
+It's performant — matches or beats ext4 on common workloads
+It's reliable — passes extensive fuzzing and long-running stress tests
+It's usable — good documentation, clear error messages, helpful tools
+It's adopted — used in real-world deployments, not just benchmarks
+
