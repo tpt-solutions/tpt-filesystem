@@ -73,6 +73,7 @@ pub struct BlockStore<D: BlockDevice> {
     synced_root: u64,
     log: IntentLog,
     data_start: u64,
+    read_only: bool,
 }
 
 impl<D: BlockDevice> BlockStore<D> {
@@ -114,6 +115,7 @@ impl<D: BlockDevice> BlockStore<D> {
             synced_root,
             log,
             data_start,
+            read_only: false,
         };
 
         // Replay transactions built on the superblock we read. Older ones are already
@@ -255,9 +257,18 @@ impl<D: BlockDevice> BlockStore<D> {
         Ok(())
     }
 
+    /// Marks this store read-only. Every later write fails with [`Error::ReadOnly`]. Used
+    /// when a read-only subvolume is mounted.
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
     /// Checkpoints the state: flushes nodes, writes the superblock, reclaims blocks freed
     /// since the last checkpoint, and resets the intent log.
     pub fn commit(&mut self) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
         self.dev.flush()?;
         self.sb.root_tree_ptr = self.root_tree.root;
         write_superblock(&mut self.dev, &mut self.sb)?;
@@ -280,6 +291,9 @@ impl<D: BlockDevice> BlockStore<D> {
     /// Writes one block of file data at `ptr`, which must come from
     /// [`BlockStore::alloc_data_block`], and records its checksum in the checksum tree.
     pub fn write_data_block(&mut self, ptr: u64, bytes: &[u8]) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
         self.check_node_ptr(ptr)?;
         if bytes.len() != self.block_size() {
             return Err(Error::CorruptNode);
@@ -378,6 +392,9 @@ impl<D: BlockDevice> NodeStore for BlockStore<D> {
     }
 
     fn write_new_block(&mut self, bytes: &[u8]) -> Result<u64> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
         debug_assert_eq!(bytes.len(), self.block_size());
         let ptr = self.allocator.alloc(1)?;
         self.dev.write_at(ptr * bytes.len() as u64, bytes)?;

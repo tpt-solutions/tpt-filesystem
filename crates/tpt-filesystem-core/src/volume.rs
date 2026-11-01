@@ -10,13 +10,14 @@ use alloc::vec::Vec;
 
 use crate::acl::{self, Entry};
 use crate::block::BlockDevice;
-use crate::btree::max_value_len;
+use crate::btree::{self, Key, Tree, max_value_len};
 use crate::directory::{self, DirEntry};
 use crate::error::{Error, Result};
 use crate::extent::{self, Extent};
 use crate::inode::{self, FileType, HEADER_LEN, Inode, ROOT_INODE, S_IFDIR, S_IFLNK, S_IFMT};
 use crate::permissions::{self, Credentials};
-use crate::store::BlockStore;
+use crate::store::{BlockStore, tree_id};
+use crate::subvolume::{self, SubvolumeInfo};
 use crate::xattr;
 
 /// Subvolume used by the single-subvolume API.
@@ -751,6 +752,110 @@ impl<D: BlockDevice> Volume<D> {
     /// Checkpoints all changes: writes the superblock and resets the intent log.
     pub fn commit(&mut self) -> Result<()> {
         self.store.commit()
+    }
+
+    /// Mounts subvolume `id`. Subvolume 1 is the default. A snapshot mounts read-only.
+    pub fn open_subvolume(dev: D, id: u64) -> Result<Self> {
+        let mut store = BlockStore::open(dev)?;
+        let read_only = if id == subvolume::DEFAULT_ID {
+            false
+        } else {
+            subvolume::info(&mut store, id)?
+                .ok_or(Error::NotFound)?
+                .read_only
+        };
+        store.set_read_only(read_only);
+        Ok(Self {
+            store,
+            subvolume: id,
+            cred: Credentials::root(),
+        })
+    }
+
+    /// The id of the subvolume this volume is mounted on.
+    pub fn subvolume_id(&self) -> u64 {
+        self.subvolume
+    }
+
+    /// Lists the subvolumes: the default, then every record in id order.
+    pub fn subvolumes(&mut self) -> Result<Vec<SubvolumeInfo>> {
+        let records = subvolume::list(&mut self.store)?;
+        let mut out = Vec::with_capacity(records.len() + 1);
+        if !records.iter().any(|s| s.id == subvolume::DEFAULT_ID) {
+            out.push(SubvolumeInfo {
+                id: subvolume::DEFAULT_ID,
+                name: String::from("default"),
+                read_only: false,
+            });
+        }
+        out.extend(records);
+        Ok(out)
+    }
+
+    /// Takes a read-only snapshot of this subvolume, named `name`, and returns its id.
+    ///
+    /// This copies rather than shares: every inode, directory entry, extended attribute,
+    /// and data block is copied into the new subvolume, so the cost is proportional to the
+    /// size of the subvolume. Shared, copy-on-write snapshots need reference counts, which
+    /// are not built yet (SPEC Appendix B31). The snapshot is durable after `sync` or
+    /// `commit`. It can be taken only from a writable subvolume.
+    pub fn snapshot(&mut self, name: &str) -> Result<u64> {
+        if name.is_empty() || name.len() > 255 || name.bytes().any(|b| b == 0) {
+            return Err(Error::InvalidName);
+        }
+        let existing = subvolume::list(&mut self.store)?;
+        if existing.iter().any(|s| s.name == name) {
+            return Err(Error::AlreadyExists);
+        }
+        let id = existing
+            .iter()
+            .map(|s| s.id)
+            .fold(subvolume::DEFAULT_ID, u64::max)
+            + 1;
+        let source = self.subvolume;
+
+        // The inode, directory, and xattr trees are copied item for item. Their keys are
+        // inode numbers and name hashes, which the copy keeps.
+        for tree in [tree_id::INODE, tree_id::DIRECTORY, tree_id::XATTR] {
+            let from = self.store.get_tree(tree, source)?;
+            let items = btree::range(&mut self.store, &from, 0, Key::MAX)?;
+            let mut to = Tree::empty(u64::from(tree));
+            for (key, value) in items {
+                btree::insert(&mut self.store, &mut to, key, &value)?;
+            }
+            self.store.put_tree(tree, id, &to)?;
+        }
+
+        // Extents get their own data blocks, so the snapshot shares nothing with the source.
+        let from = self.store.get_tree(tree_id::EXTENT, source)?;
+        let items = btree::range(&mut self.store, &from, 0, Key::MAX)?;
+        let mut to = Tree::empty(u64::from(tree_id::EXTENT));
+        for (key, value) in items {
+            let extent = Extent::decode(&value)?;
+            if extent.length != 1 {
+                return Err(Error::Unsupported);
+            }
+            let block = self.store.read_data_block(extent.physical)?;
+            let physical = self.store.alloc_data_block()?;
+            self.store.write_data_block(physical, &block)?;
+            btree::insert(
+                &mut self.store,
+                &mut to,
+                key,
+                &Extent::single(physical).encode(),
+            )?;
+        }
+        self.store.put_tree(tree_id::EXTENT, id, &to)?;
+
+        subvolume::create(
+            &mut self.store,
+            &SubvolumeInfo {
+                id,
+                name: String::from(name),
+                read_only: true,
+            },
+        )?;
+        Ok(id)
     }
 
     /// Number of free blocks on the device.

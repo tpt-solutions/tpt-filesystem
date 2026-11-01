@@ -65,6 +65,8 @@ pub enum Error {
     InvalidArgument,
     /// The operation is not implemented yet, such as truncating a file.
     Unsupported,
+    /// The subvolume is read-only, such as a snapshot.
+    ReadOnly,
 }
 
 /// Convenience alias for results in this crate.
@@ -102,6 +104,7 @@ impl fmt::Display for Error {
             Error::NotASymlink => write!(f, "not a symbolic link"),
             Error::InvalidArgument => write!(f, "invalid argument"),
             Error::Unsupported => write!(f, "operation not supported yet"),
+            Error::ReadOnly => write!(f, "read-only subvolume"),
         }
     }
 }

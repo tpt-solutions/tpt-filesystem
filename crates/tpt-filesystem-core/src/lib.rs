@@ -30,6 +30,7 @@ pub mod mkfs;
 pub mod permissions;
 pub mod scrub;
 pub mod store;
+pub mod subvolume;
 pub mod superblock;
 pub mod volume;
 pub mod xattr;

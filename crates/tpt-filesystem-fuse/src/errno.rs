@@ -28,6 +28,8 @@ pub const EINVAL: i32 = 22;
 pub const EFBIG: i32 = 27;
 /// No space left on device.
 pub const ENOSPC: i32 = 28;
+/// Read-only file system.
+pub const EROFS: i32 = 30;
 /// Result too large for the buffer.
 pub const ERANGE: i32 = 34;
 /// File name too long.
@@ -51,6 +53,7 @@ pub fn of(error: Error) -> i32 {
         Error::InvalidArgument | Error::NotASymlink => EINVAL,
         Error::InvalidName => EINVAL,
         Error::Unsupported => ENOSYS,
+        Error::ReadOnly => EROFS,
         Error::NoSpace | Error::LogFull => ENOSPC,
         Error::FileTooLarge => EFBIG,
         Error::ValueTooLarge => E2BIG,

@@ -109,11 +109,11 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 
 ## Phase 3 – Data integrity (`tpt-filesystem-scrub`, `tpt-filesystem-fsck`)
 - [x] Per-block data checksums via checksum tree — CRC32C per physical block, recorded on every data write, verified on every read, removed when the block is freed (SPEC Appendix B19). Crash sweep and corruption tests cover it: a flipped data byte now fails the read with `ChecksumMismatch`. SHA-256 values are also supported (SPEC Appendix B21). **Not done:** verification at mount; `Volume::read` surfaces the error but does not repair
-- [ ] `snapshot.rs` read-only snapshots
+- [~] Read-only snapshots — done as copies (SPEC B30): `Volume::snapshot(name)` copies the subvolume's inode, directory, xattr, and extent trees and every data block; `Volume::open_subvolume` mounts one read-only, and the store refuses writes (`ReadOnly`). `Volume::subvolumes` lists them. 6 tests in `tests/snapshot.rs`. **Not done:** instant, shared snapshots, which need reference counts (SPEC B31)
 - [ ] Read-write snapshots
 - [ ] Block reference counting and snapshot deletion
-- [ ] Snapshot space accounting + `snapshot list`
-- [ ] `subvolume.rs` create/delete/snapshot/list, separate mount
+- [ ] Snapshot space accounting + `snapshot list` (listing exists; per-snapshot space usage does not)
+- [~] `subvolume.rs` — records, list, open by id, and create-by-snapshot are done (SPEC B30). **Not done:** subvolume delete, a separate mount per subvolume in the FUSE driver, and the `tpt-fs` management CLI
 - [~] `tpt-filesystem-scrub` tool — done: `scrub::scrub` walks every reachable tree node and reads every mapped data block through its checksum, collecting all failures; `Volume::scrub` exposes it; the `crates/tpt-filesystem-scrub` command exits 0/2/1 and prints each damaged block. Tests: clean image, damaged data reported with the scrub continuing, CLI exit codes. **Not done:** the background daemon and I/O priority; scrub status is not yet written to the superblock; metadata corruption that appears after mount is not tested (the test device cannot change under a mounted volume)
 - [ ] Self-healing from mirrors/snapshots; repair logging
 - [ ] `tpt-filesystem-fsck`: `checker.rs` (superblocks, B-Trees, extents, inodes, checksums)
