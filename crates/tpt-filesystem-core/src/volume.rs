@@ -9,10 +9,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::block::BlockDevice;
+use crate::btree::max_value_len;
 use crate::directory::{self, DirEntry};
 use crate::error::{Error, Result};
 use crate::extent::{self, Extent};
-use crate::inode::{self, FileType, Inode, ROOT_INODE, S_IFDIR};
+use crate::inode::{self, FileType, HEADER_LEN, Inode, ROOT_INODE, S_IFDIR, S_IFLNK, S_IFMT};
+use crate::permissions::{self, Credentials};
 use crate::store::BlockStore;
 
 /// Subvolume used by the single-subvolume API.
@@ -25,6 +27,7 @@ const PERMISSION_MASK: u32 = 0o7777;
 pub struct Volume<D: BlockDevice> {
     store: BlockStore<D>,
     subvolume: u64,
+    cred: Credentials,
 }
 
 impl<D: BlockDevice> Volume<D> {
@@ -33,7 +36,37 @@ impl<D: BlockDevice> Volume<D> {
         Ok(Self {
             store: BlockStore::open(dev)?,
             subvolume: DEFAULT_SUBVOLUME,
+            cred: Credentials::root(),
         })
+    }
+
+    /// Sets the credentials later operations are checked against, and that new files are
+    /// owned by. The default is root, which bypasses permission bits.
+    pub fn set_credentials(&mut self, cred: Credentials) {
+        self.cred = cred;
+    }
+
+    /// Changes the permission bits of `ino`. Only its owner or root may do this.
+    pub fn set_mode(&mut self, ino: u64, permissions: u32, now: u64) -> Result<()> {
+        let mut node = self.existing(ino)?;
+        if self.cred.uid != 0 && self.cred.uid != node.uid {
+            return Err(Error::PermissionDenied);
+        }
+        node.mode = (node.mode & S_IFMT) | (permissions & PERMISSION_MASK);
+        node.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &node)
+    }
+
+    /// Changes the owner and group of `ino`. Only root may do this.
+    pub fn chown(&mut self, ino: u64, uid: u32, gid: u32, now: u64) -> Result<()> {
+        if self.cred.uid != 0 {
+            return Err(Error::PermissionDenied);
+        }
+        let mut node = self.existing(ino)?;
+        node.uid = uid;
+        node.gid = gid;
+        node.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &node)
     }
 
     /// Creates the subvolume's root directory and checkpoints.
@@ -55,13 +88,15 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Finds `name` in directory `parent`.
     pub fn lookup(&mut self, parent: u64, name: &str) -> Result<Option<DirEntry>> {
-        self.require_dir(parent)?;
+        let dir = self.require_dir(parent)?;
+        self.check(&dir, permissions::EXECUTE)?;
         directory::lookup(&mut self.store, self.subvolume, parent, name)
     }
 
     /// Lists the entries of directory `dir`, in hash order.
     pub fn readdir(&mut self, dir: u64) -> Result<Vec<DirEntry>> {
-        self.require_dir(dir)?;
+        let node = self.require_dir(dir)?;
+        self.check(&node, permissions::READ)?;
         directory::list(&mut self.store, self.subvolume, dir)
     }
 
@@ -78,13 +113,17 @@ impl<D: BlockDevice> Volume<D> {
     ) -> Result<u64> {
         directory::validate_name(name)?;
         let mut dir = self.require_dir(parent)?;
+        self.check(&dir, permissions::WRITE | permissions::EXECUTE)?;
         if directory::lookup(&mut self.store, self.subvolume, parent, name)?.is_some() {
             return Err(Error::AlreadyExists);
         }
 
         let ino = inode::allocate(&mut self.store, self.subvolume)?;
         let mode = kind.mode_bits() | (permissions & PERMISSION_MASK);
-        inode::put(&mut self.store, self.subvolume, &Inode::new(ino, mode, now))?;
+        let mut node = Inode::new(ino, mode, now);
+        node.uid = self.cred.uid;
+        node.gid = self.cred.gid;
+        inode::put(&mut self.store, self.subvolume, &node)?;
         directory::add(
             &mut self.store,
             self.subvolume,
@@ -109,6 +148,7 @@ impl<D: BlockDevice> Volume<D> {
     /// inode and its data blocks are freed.
     pub fn unlink(&mut self, parent: u64, name: &str, now: u64) -> Result<()> {
         let mut dir = self.require_dir(parent)?;
+        self.check(&dir, permissions::WRITE | permissions::EXECUTE)?;
         let entry = self.find(parent, name)?;
         if entry.file_type == FileType::Directory {
             return Err(Error::IsADirectory);
@@ -134,6 +174,7 @@ impl<D: BlockDevice> Volume<D> {
     /// Removes the empty directory `name` from `parent`.
     pub fn rmdir(&mut self, parent: u64, name: &str, now: u64) -> Result<()> {
         let mut dir = self.require_dir(parent)?;
+        self.check(&dir, permissions::WRITE | permissions::EXECUTE)?;
         let entry = self.find(parent, name)?;
         if entry.file_type != FileType::Directory {
             return Err(Error::NotADirectory);
@@ -157,6 +198,7 @@ impl<D: BlockDevice> Volume<D> {
     /// written block keeps its other bytes. The file grows to cover the write.
     pub fn write(&mut self, ino: u64, offset: u64, data: &[u8], now: u64) -> Result<usize> {
         let mut node = self.require_file(ino)?;
+        self.check(&node, permissions::WRITE)?;
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or(Error::FileTooLarge)?;
@@ -202,6 +244,7 @@ impl<D: BlockDevice> Volume<D> {
     /// Returns fewer bytes at end of file. Holes read as zeros.
     pub fn read(&mut self, ino: u64, offset: u64, len: usize) -> Result<Vec<u8>> {
         let node = self.require_file(ino)?;
+        self.check(&node, permissions::READ)?;
         if offset >= node.size {
             return Ok(Vec::new());
         }
@@ -223,6 +266,208 @@ impl<D: BlockDevice> Volume<D> {
             }
         }
         Ok(out)
+    }
+
+    /// Creates symbolic link `name` in `parent` that points at `target`, and returns its
+    /// inode number.
+    ///
+    /// The target is stored inline with the inode. A target longer than the inline limit
+    /// returns [`Error::ValueTooLarge`]. The limit is about 190 bytes at 1 KiB blocks.
+    pub fn symlink(&mut self, parent: u64, name: &str, target: &str, now: u64) -> Result<u64> {
+        directory::validate_name(name)?;
+        if target.len() > self.max_inline() {
+            return Err(Error::ValueTooLarge);
+        }
+        let mut dir = self.require_dir(parent)?;
+        self.check(&dir, permissions::WRITE | permissions::EXECUTE)?;
+        if directory::lookup(&mut self.store, self.subvolume, parent, name)?.is_some() {
+            return Err(Error::AlreadyExists);
+        }
+
+        let ino = inode::allocate(&mut self.store, self.subvolume)?;
+        let mut node = Inode::new(ino, S_IFLNK | 0o777, now);
+        node.uid = self.cred.uid;
+        node.gid = self.cred.gid;
+        node.size = target.len() as u64;
+        node.inline_data = target.as_bytes().to_vec();
+        inode::put(&mut self.store, self.subvolume, &node)?;
+        directory::add(
+            &mut self.store,
+            self.subvolume,
+            parent,
+            DirEntry {
+                inode: ino,
+                file_type: FileType::Symlink,
+                name: String::from(name),
+            },
+        )?;
+
+        dir.mtime = now;
+        dir.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &dir)?;
+        Ok(ino)
+    }
+
+    /// Returns the target of symbolic link `ino`.
+    pub fn readlink(&mut self, ino: u64) -> Result<String> {
+        let node = self.existing(ino)?;
+        if node.mode & S_IFMT != S_IFLNK {
+            return Err(Error::NotASymlink);
+        }
+        String::from_utf8(node.inline_data).map_err(|_| Error::CorruptNode)
+    }
+
+    /// Adds hard link `name` in `parent` to the existing non-directory inode `target`.
+    pub fn link(&mut self, parent: u64, name: &str, target: u64, now: u64) -> Result<()> {
+        directory::validate_name(name)?;
+        let mut dir = self.require_dir(parent)?;
+        self.check(&dir, permissions::WRITE | permissions::EXECUTE)?;
+        let mut node = self.existing(target)?;
+        if node.is_dir() {
+            return Err(Error::IsADirectory);
+        }
+        if directory::lookup(&mut self.store, self.subvolume, parent, name)?.is_some() {
+            return Err(Error::AlreadyExists);
+        }
+
+        let file_type = FileType::from_mode(node.mode).ok_or(Error::CorruptNode)?;
+        directory::add(
+            &mut self.store,
+            self.subvolume,
+            parent,
+            DirEntry {
+                inode: target,
+                file_type,
+                name: String::from(name),
+            },
+        )?;
+
+        node.nlink += 1;
+        node.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &node)?;
+        dir.mtime = now;
+        dir.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &dir)
+    }
+
+    /// Renames `src_name` in `src_dir` to `dst_name` in `dst_dir`.
+    ///
+    /// Follows POSIX rules:
+    /// - Renaming a name to itself, or to another hard link of the same file, does nothing.
+    /// - An existing target is replaced. A file cannot replace a directory, a directory
+    ///   cannot replace a file, and a directory can replace only an empty directory.
+    /// - A directory cannot move into its own subtree ([`Error::InvalidArgument`]). Without
+    ///   parent pointers, this walks the moved directory's subtree, so it costs in
+    ///   proportion to that subtree.
+    /// - Both directories need write and search permission.
+    ///
+    /// Every check runs before anything changes.
+    pub fn rename(
+        &mut self,
+        src_dir: u64,
+        src_name: &str,
+        dst_dir: u64,
+        dst_name: &str,
+        now: u64,
+    ) -> Result<()> {
+        directory::validate_name(dst_name)?;
+        let mut src_parent = self.require_dir(src_dir)?;
+        self.check(&src_parent, permissions::WRITE | permissions::EXECUTE)?;
+        let same_dir = src_dir == dst_dir;
+        let mut dst_parent = if same_dir {
+            src_parent.clone()
+        } else {
+            let node = self.require_dir(dst_dir)?;
+            self.check(&node, permissions::WRITE | permissions::EXECUTE)?;
+            node
+        };
+
+        let moved = self.find(src_dir, src_name)?;
+        if same_dir && src_name == dst_name {
+            return Ok(());
+        }
+        let mut moved_node = self.existing(moved.inode)?;
+        let existing = directory::lookup(&mut self.store, self.subvolume, dst_dir, dst_name)?;
+        if existing
+            .as_ref()
+            .is_some_and(|target| target.inode == moved.inode)
+        {
+            return Ok(());
+        }
+        if moved_node.is_dir() && self.is_within(moved.inode, dst_dir)? {
+            return Err(Error::InvalidArgument);
+        }
+
+        let replaced = match existing {
+            None => None,
+            Some(target) => {
+                let node = self.existing(target.inode)?;
+                match (moved_node.is_dir(), node.is_dir()) {
+                    (true, false) => return Err(Error::NotADirectory),
+                    (false, true) => return Err(Error::IsADirectory),
+                    (true, true) => {
+                        if !directory::list(&mut self.store, self.subvolume, target.inode)?
+                            .is_empty()
+                        {
+                            return Err(Error::DirectoryNotEmpty);
+                        }
+                    }
+                    (false, false) => {}
+                }
+                Some((target, node))
+            }
+        };
+
+        if let Some((target, mut node)) = replaced {
+            directory::remove(&mut self.store, self.subvolume, dst_dir, dst_name)?;
+            if node.is_dir() {
+                inode::delete(&mut self.store, self.subvolume, target.inode)?;
+                let parent = if same_dir {
+                    &mut src_parent
+                } else {
+                    &mut dst_parent
+                };
+                parent.nlink -= 1;
+            } else {
+                node.nlink -= 1;
+                node.ctime = now;
+                if node.nlink == 0 {
+                    extent::free_file(&mut self.store, self.subvolume, target.inode)?;
+                    inode::delete(&mut self.store, self.subvolume, target.inode)?;
+                } else {
+                    inode::put(&mut self.store, self.subvolume, &node)?;
+                }
+            }
+        }
+
+        directory::remove(&mut self.store, self.subvolume, src_dir, src_name)?;
+        directory::add(
+            &mut self.store,
+            self.subvolume,
+            dst_dir,
+            DirEntry {
+                inode: moved.inode,
+                file_type: moved.file_type,
+                name: String::from(dst_name),
+            },
+        )?;
+
+        if moved_node.is_dir() && !same_dir {
+            src_parent.nlink -= 1;
+            dst_parent.nlink += 1;
+        }
+        moved_node.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &moved_node)?;
+
+        src_parent.mtime = now;
+        src_parent.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &src_parent)?;
+        if !same_dir {
+            dst_parent.mtime = now;
+            dst_parent.ctime = now;
+            inode::put(&mut self.store, self.subvolume, &dst_parent)?;
+        }
+        Ok(())
     }
 
     /// Makes all changes crash-safe. Data blocks are flushed first, then the metadata
@@ -272,6 +517,39 @@ impl<D: BlockDevice> Volume<D> {
             Some(node) if node.is_dir() => Err(Error::IsADirectory),
             Some(node) => Ok(node),
         }
+    }
+
+    /// Returns true if directory `target` is `ancestor` or lies somewhere below it.
+    fn is_within(&mut self, ancestor: u64, target: u64) -> Result<bool> {
+        let mut stack = alloc::vec![ancestor];
+        while let Some(dir) = stack.pop() {
+            if dir == target {
+                return Ok(true);
+            }
+            for entry in directory::list(&mut self.store, self.subvolume, dir)? {
+                if entry.file_type == FileType::Directory {
+                    stack.push(entry.inode);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn existing(&mut self, ino: u64) -> Result<Inode> {
+        inode::get(&mut self.store, self.subvolume, ino)?.ok_or(Error::NotFound)
+    }
+
+    fn check(&self, node: &Inode, want: u32) -> Result<()> {
+        if permissions::allowed(node, self.cred, want) {
+            Ok(())
+        } else {
+            Err(Error::PermissionDenied)
+        }
+    }
+
+    /// Largest symlink target that fits inline with its inode.
+    fn max_inline(&self) -> usize {
+        max_value_len(self.block_size()).saturating_sub(HEADER_LEN)
     }
 
     fn find(&mut self, parent: u64, name: &str) -> Result<DirEntry> {

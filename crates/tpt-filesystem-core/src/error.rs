@@ -57,6 +57,12 @@ pub enum Error {
     DirectoryNotEmpty,
     /// The file offset or length would overflow the file size.
     FileTooLarge,
+    /// The caller lacks the permission for this operation.
+    PermissionDenied,
+    /// The inode is not a symbolic link.
+    NotASymlink,
+    /// The request is not allowed, such as moving a directory into its own subtree.
+    InvalidArgument,
 }
 
 /// Convenience alias for results in this crate.
@@ -90,6 +96,9 @@ impl fmt::Display for Error {
             Error::IsADirectory => write!(f, "is a directory"),
             Error::DirectoryNotEmpty => write!(f, "directory not empty"),
             Error::FileTooLarge => write!(f, "file offset or length too large"),
+            Error::PermissionDenied => write!(f, "permission denied"),
+            Error::NotASymlink => write!(f, "not a symbolic link"),
+            Error::InvalidArgument => write!(f, "invalid argument"),
         }
     }
 }

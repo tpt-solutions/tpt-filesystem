@@ -26,6 +26,7 @@ pub mod inode;
 pub mod intent_log;
 pub mod layout;
 pub mod mkfs;
+pub mod permissions;
 pub mod scrub;
 pub mod store;
 pub mod superblock;

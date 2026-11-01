@@ -20,7 +20,9 @@ pub const ROOT_INODE: u64 = 2;
 pub const FIRST_USER_INODE: u64 = 3;
 
 const COUNTER_KEY: Key = 0;
-const HEADER: usize = 128;
+/// Length of the fixed inode header. Inline data follows it.
+pub const HEADER_LEN: usize = 128;
+const HEADER: usize = HEADER_LEN;
 const CHECKSUM: usize = 96;
 
 /// POSIX file-type bits in `mode`.
