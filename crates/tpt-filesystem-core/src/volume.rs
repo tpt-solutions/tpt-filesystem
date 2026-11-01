@@ -125,6 +125,10 @@ impl<D: BlockDevice> Volume<D> {
         now: u64,
     ) -> Result<u64> {
         directory::validate_name(name)?;
+        if kind.is_special() {
+            // Special files are made with mknod, which takes a device number.
+            return Err(Error::InvalidArgument);
+        }
         let mut dir = self.require_dir(parent)?;
         self.check(&dir, permissions::WRITE | permissions::EXECUTE)?;
         if directory::lookup(&mut self.store, self.subvolume, parent, name)?.is_some() {
@@ -493,6 +497,86 @@ impl<D: BlockDevice> Volume<D> {
         inode::put(&mut self.store, self.subvolume, &node)
     }
 
+    /// Creates a special file `name` in `parent` and returns its inode number.
+    ///
+    /// `kind` is [`FileType::CharDevice`], [`FileType::BlockDevice`], [`FileType::Fifo`], or
+    /// [`FileType::Socket`]. Device nodes keep `rdev` and require root, as on POSIX. FIFOs and
+    /// sockets ignore `rdev`. Reading or writing a special file returns
+    /// [`Error::InvalidArgument`]: device I/O is not part of the core.
+    pub fn mknod(
+        &mut self,
+        parent: u64,
+        name: &str,
+        kind: FileType,
+        permissions: u32,
+        rdev: u64,
+        now: u64,
+    ) -> Result<u64> {
+        directory::validate_name(name)?;
+        if !kind.is_special() {
+            return Err(Error::InvalidArgument);
+        }
+        let is_device = matches!(kind, FileType::CharDevice | FileType::BlockDevice);
+        if is_device && self.cred.uid != 0 {
+            return Err(Error::PermissionDenied);
+        }
+        let mut dir = self.require_dir(parent)?;
+        self.check(&dir, permissions::WRITE | permissions::EXECUTE)?;
+        if directory::lookup(&mut self.store, self.subvolume, parent, name)?.is_some() {
+            return Err(Error::AlreadyExists);
+        }
+
+        let ino = inode::allocate(&mut self.store, self.subvolume)?;
+        let mode = kind.mode_bits() | (permissions & PERMISSION_MASK);
+        let mut node = Inode::new(ino, mode, now);
+        node.uid = self.cred.uid;
+        node.gid = self.cred.gid;
+        if is_device {
+            node.inline_data = rdev.to_le_bytes().to_vec();
+        }
+        let inherited = self.default_acl(parent)?;
+        if let Some(entries) = &inherited {
+            node.mode = (node.mode & S_IFMT) | acl::mode_bits(entries);
+        }
+        inode::put(&mut self.store, self.subvolume, &node)?;
+        if let Some(entries) = &inherited {
+            self.store_acl(ino, entries, false)?;
+        }
+        directory::add(
+            &mut self.store,
+            self.subvolume,
+            parent,
+            DirEntry {
+                inode: ino,
+                file_type: kind,
+                name: String::from(name),
+            },
+        )?;
+
+        dir.mtime = now;
+        dir.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &dir)?;
+        Ok(ino)
+    }
+
+    /// Returns the device number of a character or block device node.
+    ///
+    /// Returns [`Error::InvalidArgument`] for any other kind of inode.
+    pub fn device_number(&mut self, ino: u64) -> Result<u64> {
+        let node = self.existing(ino)?;
+        match FileType::from_mode(node.mode) {
+            Some(FileType::CharDevice | FileType::BlockDevice) => {
+                let bytes: [u8; 8] = node
+                    .inline_data
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::CorruptNode)?;
+                Ok(u64::from_le_bytes(bytes))
+            }
+            _ => Err(Error::InvalidArgument),
+        }
+    }
+
     /// Renames `src_name` in `src_dir` to `dst_name` in `dst_dir`.
     ///
     /// Follows POSIX rules:
@@ -657,6 +741,9 @@ impl<D: BlockDevice> Volume<D> {
         match inode::get(&mut self.store, self.subvolume, ino)? {
             None => Err(Error::NotFound),
             Some(node) if node.is_dir() => Err(Error::IsADirectory),
+            Some(node) if FileType::from_mode(node.mode).is_some_and(FileType::is_special) => {
+                Err(Error::InvalidArgument)
+            }
             Some(node) => Ok(node),
         }
     }

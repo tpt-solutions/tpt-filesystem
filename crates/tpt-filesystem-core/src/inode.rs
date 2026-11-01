@@ -33,6 +33,14 @@ pub const S_IFREG: u32 = 0o100_000;
 pub const S_IFDIR: u32 = 0o040_000;
 /// Symbolic link type bits.
 pub const S_IFLNK: u32 = 0o120_000;
+/// Character device type bits.
+pub const S_IFCHR: u32 = 0o020_000;
+/// Block device type bits.
+pub const S_IFBLK: u32 = 0o060_000;
+/// FIFO (named pipe) type bits.
+pub const S_IFIFO: u32 = 0o010_000;
+/// Socket type bits.
+pub const S_IFSOCK: u32 = 0o140_000;
 
 /// File type as stored in directory entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +52,14 @@ pub enum FileType {
     Directory = 2,
     /// Symbolic link.
     Symlink = 3,
+    /// Character device. Its device number is kept in the inode.
+    CharDevice = 4,
+    /// Block device. Its device number is kept in the inode.
+    BlockDevice = 5,
+    /// FIFO (named pipe).
+    Fifo = 6,
+    /// Unix-domain socket node.
+    Socket = 7,
 }
 
 impl FileType {
@@ -53,6 +69,10 @@ impl FileType {
             1 => Ok(Self::Regular),
             2 => Ok(Self::Directory),
             3 => Ok(Self::Symlink),
+            4 => Ok(Self::CharDevice),
+            5 => Ok(Self::BlockDevice),
+            6 => Ok(Self::Fifo),
+            7 => Ok(Self::Socket),
             _ => Err(Error::CorruptNode),
         }
     }
@@ -63,6 +83,10 @@ impl FileType {
             Self::Regular => S_IFREG,
             Self::Directory => S_IFDIR,
             Self::Symlink => S_IFLNK,
+            Self::CharDevice => S_IFCHR,
+            Self::BlockDevice => S_IFBLK,
+            Self::Fifo => S_IFIFO,
+            Self::Socket => S_IFSOCK,
         }
     }
 
@@ -72,8 +96,20 @@ impl FileType {
             S_IFREG => Some(Self::Regular),
             S_IFDIR => Some(Self::Directory),
             S_IFLNK => Some(Self::Symlink),
+            S_IFCHR => Some(Self::CharDevice),
+            S_IFBLK => Some(Self::BlockDevice),
+            S_IFIFO => Some(Self::Fifo),
+            S_IFSOCK => Some(Self::Socket),
             _ => None,
         }
+    }
+
+    /// Returns true for devices, FIFOs, and sockets: files with no data of their own.
+    pub fn is_special(self) -> bool {
+        matches!(
+            self,
+            Self::CharDevice | Self::BlockDevice | Self::Fifo | Self::Socket
+        )
     }
 }
 
@@ -302,7 +338,8 @@ mod tests {
             FileType::from_mode(S_IFDIR | 0o700),
             Some(FileType::Directory)
         );
-        assert_eq!(FileType::from_mode(0o020_000), None);
+        // 0o070000 is not an assigned file type.
+        assert_eq!(FileType::from_mode(0o070_000), None);
         assert_eq!(FileType::from_u8(0), Err(Error::CorruptNode));
     }
 
