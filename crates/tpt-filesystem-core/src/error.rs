@@ -63,6 +63,8 @@ pub enum Error {
     NotASymlink,
     /// The request is not allowed, such as moving a directory into its own subtree.
     InvalidArgument,
+    /// The operation is not implemented yet, such as truncating a file.
+    Unsupported,
 }
 
 /// Convenience alias for results in this crate.
@@ -99,6 +101,7 @@ impl fmt::Display for Error {
             Error::PermissionDenied => write!(f, "permission denied"),
             Error::NotASymlink => write!(f, "not a symbolic link"),
             Error::InvalidArgument => write!(f, "invalid argument"),
+            Error::Unsupported => write!(f, "operation not supported yet"),
         }
     }
 }

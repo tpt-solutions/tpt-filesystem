@@ -81,6 +81,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tpt-filesystem-fuse"
+version = "0.1.0"
+dependencies = [
+ "tpt-filesystem-core",
+]
+
+[[package]]
 name = "tpt-filesystem-mkfs"
 version = "0.1.0"
 dependencies = [

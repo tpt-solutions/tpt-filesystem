@@ -95,7 +95,7 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [ ] File attributes (immutable, append-only, no-dump)
 - [ ] Sparse files; inline data for small files
 - [ ] Hash-based directory indexing
-- [ ] FUSE driver on `fuser`: lookup/getattr/read/write/create/mkdir/unlink/rmdir/rename/fsync/statfs/etc.
+- [~] FUSE driver (`crates/tpt-filesystem-fuse`, uncommitted) — speaks the kernel FUSE protocol (ABI 7.31) directly, with no third-party crates (SPEC B29). Done: the protocol codec (`protocol`), a dispatcher over `Volume` (`server`) covering lookup, getattr, setattr (chmod, chown), readlink, symlink, mknod, mkdir, create, unlink, rmdir, rename, link, open, read, write, flush, release, fsync, opendir, readdir, releasedir, statfs, xattrs, access, init, destroy. Verified: 22 tests on Windows (protocol offsets, round trips through an in-memory volume, errors, permissions); type-checks and clippy-clean for `aarch64-unknown-linux-gnu`. **Not verified:** the mount itself (`mount.rs`) has not run against a Linux kernel; it needs a Linux host, root, and `/dev/fuse`. **Gaps:** truncation returns `ENOSYS`; setattr timestamps are not stored; `..` lists the directory itself; `access` leaves checks to each operation; writes capped at 128 KiB; no `fusermount` helper, so mounting needs root.
 - [ ] Mount options, unmount handling, `fsync` → intent log
 - [ ] POSIX conformance suite (pjdfstest / fstest) on Linux
 - [ ] Real-workload testing (build a kernel, git, database, VM images)

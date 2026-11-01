@@ -42,6 +42,10 @@ These are **expected** SPDX values and have **not yet been verified** against cr
 
 Removed from the plan: `zerocopy` and `bytemuck` (SPEC Appendix B8), and `sha2` (now current).
 
+## FUSE driver: no third-party crates
+
+`tpt-filesystem-fuse` speaks the kernel's FUSE protocol directly (ABI 7.31) and does not use a FUSE library. An earlier draft used `fuser`, which pulled in `unicode-ident` under `(MIT OR Apache-2.0) AND Unicode-3.0`. That license is not MIT-electable. The project decided to keep the MIT-only policy and drop `fuser`, so the crate now has no third-party dependencies, and the license gate passes.
+
 ## Excluded
 
 - `blake3`: CC0-1.0 OR Apache-2.0. No MIT option, so it is not MIT-electable. Replaced by SHA-256 (see SPEC.md Appendix A, change 2).

@@ -725,8 +725,14 @@ impl<D: BlockDevice> Volume<D> {
         self.store.into_device()
     }
 
-    fn block_size(&self) -> usize {
+    /// Filesystem block size in bytes.
+    pub fn block_size(&self) -> usize {
         self.store.superblock().block_size as usize
+    }
+
+    /// Total number of blocks on the device.
+    pub fn total_blocks(&self) -> u64 {
+        self.store.superblock().total_blocks
     }
 
     fn require_dir(&mut self, ino: u64) -> Result<Inode> {

@@ -5,6 +5,7 @@ members = [
     "crates/tpt-filesystem-core",
     "crates/tpt-filesystem-mkfs",
     "crates/tpt-filesystem-scrub",
+    "crates/tpt-filesystem-fuse",
 ]
 
 [workspace.package]

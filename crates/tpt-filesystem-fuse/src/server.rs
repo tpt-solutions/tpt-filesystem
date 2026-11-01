@@ -1,0 +1,706 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Request dispatcher: applies FUSE requests to a volume and builds the replies.
+//!
+//! Generic over the device, so the whole protocol path runs in memory under test. The
+//! clock is injected so timestamps are deterministic in tests. Each request sets the
+//! caller's uid and gid as the credentials for its operation.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use tpt_filesystem_core::Error;
+use tpt_filesystem_core::block::BlockDevice;
+use tpt_filesystem_core::inode::FileType as CoreType;
+use tpt_filesystem_core::permissions::Credentials;
+use tpt_filesystem_core::volume::Volume;
+
+use crate::attr::{self, Kind, NodeAttr, to_core, to_fuse};
+use crate::errno;
+use crate::protocol::{self as p, InHeader, op, setattr};
+
+type Res = Result<Vec<u8>, i32>;
+
+fn core<T>(result: tpt_filesystem_core::Result<T>) -> Result<T, i32> {
+    result.map_err(errno::of)
+}
+
+fn text(body: &[u8]) -> Result<(&str, &[u8]), i32> {
+    p::cstr(body).ok_or(errno::EINVAL)
+}
+
+fn arg_u32(body: &[u8], off: usize) -> Result<u32, i32> {
+    p::u32_at(body, off).ok_or(errno::EINVAL)
+}
+
+fn arg_u64(body: &[u8], off: usize) -> Result<u64, i32> {
+    p::u64_at(body, off).ok_or(errno::EINVAL)
+}
+
+/// Serves FUSE requests from one volume.
+pub struct Server<D: BlockDevice> {
+    vol: Volume<D>,
+    block_size: u64,
+    clock: fn() -> u64,
+}
+
+impl<D: BlockDevice> Server<D> {
+    /// Serves `vol`. `clock` supplies timestamps in nanoseconds.
+    pub fn new(vol: Volume<D>, clock: fn() -> u64) -> Self {
+        let block_size = vol.block_size() as u64;
+        Self {
+            vol,
+            block_size,
+            clock,
+        }
+    }
+
+    /// Returns the volume, for example to release its device after unmounting.
+    pub fn into_volume(self) -> Volume<D> {
+        self.vol
+    }
+
+    /// Handles one request and returns the reply, or `None` if the kernel expects none.
+    pub fn handle(&mut self, buf: &[u8]) -> Option<Vec<u8>> {
+        let h = p::in_header(buf)?;
+        let end = (h.len as usize).clamp(p::IN_HEADER_LEN, buf.len());
+        let body = &buf[p::IN_HEADER_LEN..end];
+        match h.opcode {
+            op::FORGET | op::BATCH_FORGET => None,
+            op::DESTROY => {
+                // Unmounting: make everything durable.
+                let _ = self.vol.sync();
+                None
+            }
+            op::INIT => Some(match arg_u32(body, 0) {
+                Ok(_) => p::reply(h.unique, &p::init_bytes()),
+                Err(e) => p::reply_error(h.unique, e),
+            }),
+            _ => Some(match self.dispatch(&h, body) {
+                Ok(bytes) => p::reply(h.unique, &bytes),
+                Err(e) => p::reply_error(h.unique, e),
+            }),
+        }
+    }
+
+    fn dispatch(&mut self, h: &InHeader, body: &[u8]) -> Res {
+        self.vol.set_credentials(Credentials::new(h.uid, h.gid));
+        let ino = to_core(h.nodeid);
+        let now = (self.clock)();
+        match h.opcode {
+            op::LOOKUP => {
+                let (name, _) = text(body)?;
+                let entry = core(self.vol.lookup(ino, name))?.ok_or(errno::ENOENT)?;
+                self.entry(entry.inode)
+            }
+            op::GETATTR => self.attr_out(ino),
+            op::SETATTR => self.setattr(ino, body, now),
+            op::READLINK => Ok(core(self.vol.readlink(ino))?.into_bytes()),
+            op::SYMLINK => {
+                let (name, rest) = text(body)?;
+                let (target, _) = text(rest)?;
+                let new = core(self.vol.symlink(ino, name, target, now))?;
+                self.entry(new)
+            }
+            op::MKNOD => {
+                let mode = arg_u32(body, 0)?;
+                let rdev = arg_u32(body, 4)?;
+                let umask = arg_u32(body, 8)?;
+                let (name, _) = text(&body[16..])?;
+                let kind = CoreType::from_mode(mode).ok_or(errno::EINVAL)?;
+                let perm = mode & !umask & 0o7777;
+                let new = match kind {
+                    CoreType::Regular => core(self.vol.create(ino, name, kind, perm, now))?,
+                    _ => core(self.vol.mknod(ino, name, kind, perm, u64::from(rdev), now))?,
+                };
+                self.entry(new)
+            }
+            op::MKDIR => {
+                let mode = arg_u32(body, 0)?;
+                let umask = arg_u32(body, 4)?;
+                let (name, _) = text(&body[8..])?;
+                let new = core(self.vol.create(
+                    ino,
+                    name,
+                    CoreType::Directory,
+                    mode & !umask & 0o7777,
+                    now,
+                ))?;
+                self.entry(new)
+            }
+            op::UNLINK => {
+                let (name, _) = text(body)?;
+                core(self.vol.unlink(ino, name, now))?;
+                Ok(Vec::new())
+            }
+            op::RMDIR => {
+                let (name, _) = text(body)?;
+                core(self.vol.rmdir(ino, name, now))?;
+                Ok(Vec::new())
+            }
+            op::RENAME => {
+                let newdir = to_core(arg_u64(body, 0)?);
+                let (name, rest) = text(&body[8..])?;
+                let (newname, _) = text(rest)?;
+                core(self.vol.rename(ino, name, newdir, newname, now))?;
+                Ok(Vec::new())
+            }
+            op::LINK => {
+                let target = to_core(arg_u64(body, 0)?);
+                let (name, _) = text(&body[8..])?;
+                core(self.vol.link(ino, name, target, now))?;
+                self.entry(target)
+            }
+            op::OPEN => {
+                let node = core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?;
+                if node.is_dir() {
+                    return Err(errno::EISDIR);
+                }
+                Ok(p::open_bytes(0).to_vec())
+            }
+            op::READ => {
+                let offset = arg_u64(body, 8)?;
+                let size = arg_u32(body, 16)? as usize;
+                core(self.vol.read(ino, offset, size))
+            }
+            op::WRITE => {
+                let offset = arg_u64(body, 8)?;
+                let data = body.get(40..).ok_or(errno::EINVAL)?;
+                let written = core(self.vol.write(ino, offset, data, now))?;
+                Ok(p::write_bytes(written as u32).to_vec())
+            }
+            op::STATFS => Ok(p::statfs_bytes(
+                self.vol.total_blocks(),
+                self.vol.free_blocks(),
+                self.block_size as u32,
+            )
+            .to_vec()),
+            op::FSYNC | op::RELEASE => {
+                core(self.vol.sync())?;
+                Ok(Vec::new())
+            }
+            op::FLUSH | op::RELEASEDIR | op::FSYNCDIR => Ok(Vec::new()),
+            op::OPENDIR => {
+                let node = core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?;
+                if !node.is_dir() {
+                    return Err(errno::ENOTDIR);
+                }
+                Ok(p::open_bytes(0).to_vec())
+            }
+            op::READDIR => self.readdir(ino, body),
+            op::SETXATTR => {
+                let size = arg_u32(body, 0)? as usize;
+                let (name, rest) = text(&body[8..])?;
+                let value = rest.get(..size).ok_or(errno::EINVAL)?;
+                core(self.vol.setxattr(ino, name, value, now))?;
+                Ok(Vec::new())
+            }
+            op::GETXATTR => {
+                let size = arg_u32(body, 0)?;
+                let (name, _) = text(&body[8..])?;
+                let value = match self.vol.getxattr(ino, name) {
+                    Ok(value) => value,
+                    Err(Error::NotFound) => return Err(errno::ENODATA),
+                    Err(e) => return Err(errno::of(e)),
+                };
+                xattr_reply(&value, size)
+            }
+            op::LISTXATTR => {
+                let size = arg_u32(body, 0)?;
+                let mut bytes = Vec::new();
+                for name in core(self.vol.listxattr(ino))? {
+                    bytes.extend_from_slice(name.as_bytes());
+                    bytes.push(0);
+                }
+                xattr_reply(&bytes, size)
+            }
+            op::REMOVEXATTR => {
+                let (name, _) = text(body)?;
+                match self.vol.removexattr(ino, name, now) {
+                    Ok(()) => Ok(Vec::new()),
+                    Err(Error::NotFound) => Err(errno::ENODATA),
+                    Err(e) => Err(errno::of(e)),
+                }
+            }
+            op::ACCESS => {
+                // Each operation checks permissions as the caller, so access only needs the
+                // inode to exist.
+                core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?;
+                Ok(Vec::new())
+            }
+            op::CREATE => {
+                let mode = arg_u32(body, 4)?;
+                let umask = arg_u32(body, 8)?;
+                let (name, _) = text(&body[16..])?;
+                let new = core(self.vol.create(
+                    ino,
+                    name,
+                    CoreType::Regular,
+                    mode & !umask & 0o7777,
+                    now,
+                ))?;
+                let mut out = self.entry(new)?;
+                out.extend_from_slice(&p::open_bytes(0));
+                Ok(out)
+            }
+            _ => Err(errno::ENOSYS),
+        }
+    }
+
+    /// Attributes of inode `ino`, as FUSE reports them.
+    fn attr(&mut self, ino: u64) -> Result<NodeAttr, i32> {
+        let node = core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?;
+        let rdev = match CoreType::from_mode(node.mode) {
+            Some(CoreType::CharDevice | CoreType::BlockDevice) => {
+                core(self.vol.device_number(ino))?
+            }
+            _ => 0,
+        };
+        attr::node_attr(&node, self.block_size, rdev).ok_or(errno::EIO)
+    }
+
+    fn entry(&mut self, ino: u64) -> Res {
+        let a = self.attr(ino)?;
+        Ok(p::entry_bytes(&a, self.block_size as u32).to_vec())
+    }
+
+    fn attr_out(&mut self, ino: u64) -> Res {
+        let a = self.attr(ino)?;
+        Ok(p::attr_out_bytes(&a, self.block_size as u32).to_vec())
+    }
+
+    fn setattr(&mut self, ino: u64, body: &[u8], now: u64) -> Res {
+        let valid = arg_u32(body, 0)?;
+        let node = core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?;
+        if valid & setattr::SIZE != 0 && arg_u64(body, 16)? != node.size {
+            // Truncation is not implemented in the core yet.
+            return Err(errno::ENOSYS);
+        }
+        if valid & setattr::MODE != 0 {
+            let mode = arg_u32(body, 68)?;
+            core(self.vol.set_mode(ino, mode & 0o7777, now))?;
+        }
+        if valid & (setattr::UID | setattr::GID) != 0 {
+            let uid = if valid & setattr::UID != 0 {
+                arg_u32(body, 76)?
+            } else {
+                node.uid
+            };
+            let gid = if valid & setattr::GID != 0 {
+                arg_u32(body, 80)?
+            } else {
+                node.gid
+            };
+            core(self.vol.chown(ino, uid, gid, now))?;
+        }
+        self.attr_out(ino)
+    }
+
+    fn readdir(&mut self, ino: u64, body: &[u8]) -> Res {
+        let offset = arg_u64(body, 8)?;
+        let size = arg_u32(body, 16)? as usize;
+        let node = core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?;
+        if !node.is_dir() {
+            return Err(errno::ENOTDIR);
+        }
+
+        // "." and ".." come first. ".." is the directory itself, since directories store
+        // no parent pointer.
+        let self_ino = to_fuse(ino);
+        let mut entries: Vec<(u64, u32, String)> = alloc::vec![
+            (self_ino, p::dirent_type(Kind::Directory), String::from(".")),
+            (
+                self_ino,
+                p::dirent_type(Kind::Directory),
+                String::from("..")
+            ),
+        ];
+        for entry in core(self.vol.readdir(ino))? {
+            let dtype = p::dirent_type(Kind::of(entry.file_type));
+            entries.push((to_fuse(entry.inode), dtype, entry.name));
+        }
+
+        let mut out = Vec::new();
+        for (i, (fuse_ino, dtype, name)) in entries.iter().enumerate().skip(offset as usize) {
+            let record = p::dirent_bytes(*fuse_ino, (i + 1) as u64, *dtype, name);
+            if out.len() + record.len() > size {
+                break;
+            }
+            out.extend_from_slice(&record);
+        }
+        Ok(out)
+    }
+}
+
+/// Replies to an xattr request. A zero `size` asks for the length only.
+fn xattr_reply(data: &[u8], size: u32) -> Res {
+    if size == 0 {
+        Ok(p::xattr_size_bytes(data.len() as u32).to_vec())
+    } else if data.len() > size as usize {
+        Err(errno::ERANGE)
+    } else {
+        Ok(data.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{IN_HEADER_LEN, OUT_HEADER_LEN};
+    use tpt_filesystem_core::block::MemDevice;
+    use tpt_filesystem_core::inode::S_IFREG;
+    use tpt_filesystem_core::layout::{get_u32, get_u64, put_u32, put_u64};
+    use tpt_filesystem_core::mkfs::{FormatOptions, format};
+
+    const FUSE_ROOT: u64 = 1;
+    const ROOT_CALLER: u32 = 0;
+    const USER: u32 = 1000;
+
+    fn clock() -> u64 {
+        1_000_000_000
+    }
+
+    fn server() -> Server<MemDevice> {
+        let mut dev = MemDevice::new(1 << 20);
+        format(
+            &mut dev,
+            &FormatOptions {
+                block_size: 1024,
+                uuid: [1; 16],
+                dir_hash_key: [2; 16],
+                creation_time: 0,
+                log_blocks: 16,
+            },
+        )
+        .unwrap();
+        let mut vol = Volume::open(dev).unwrap();
+        vol.create_root(0).unwrap();
+        // Let the test user create files in the root.
+        vol.set_mode(tpt_filesystem_core::inode::ROOT_INODE, 0o777, 0)
+            .unwrap();
+        Server::new(vol, clock)
+    }
+
+    fn request(opcode: u32, nodeid: u64, uid: u32, body: &[u8]) -> Vec<u8> {
+        let total = IN_HEADER_LEN + body.len();
+        let mut buf = alloc::vec![0u8; total];
+        put_u32(&mut buf, 0, total as u32);
+        put_u32(&mut buf, 4, opcode);
+        put_u64(&mut buf, 8, 7);
+        put_u64(&mut buf, 16, nodeid);
+        put_u32(&mut buf, 24, uid);
+        put_u32(&mut buf, 28, 100);
+        buf[IN_HEADER_LEN..].copy_from_slice(body);
+        buf
+    }
+
+    /// Sends a request and returns the reply's error code and body.
+    fn call(s: &mut Server<MemDevice>, req: Vec<u8>) -> (i32, Vec<u8>) {
+        let reply = s.handle(&req).expect("a reply");
+        assert_eq!(get_u64(&reply, 8), 7, "unique is echoed");
+        (get_u32(&reply, 4) as i32, reply[OUT_HEADER_LEN..].to_vec())
+    }
+
+    fn cname(name: &str) -> Vec<u8> {
+        let mut out = name.as_bytes().to_vec();
+        out.push(0);
+        out
+    }
+
+    /// Body for CREATE or MKDIR-like requests: header fields, then the name.
+    fn create_body(mode: u32, umask: u32, name: &str) -> Vec<u8> {
+        let mut body = alloc::vec![0u8; 16];
+        put_u32(&mut body, 0, 0); // flags
+        put_u32(&mut body, 4, mode);
+        put_u32(&mut body, 8, umask);
+        body.extend_from_slice(&cname(name));
+        body
+    }
+
+    fn entry_nodeid(body: &[u8]) -> u64 {
+        get_u64(body, 0)
+    }
+
+    fn attr_mode(attr_out: &[u8]) -> u32 {
+        get_u32(attr_out, 16 + 60)
+    }
+
+    fn lookup(s: &mut Server<MemDevice>, parent: u64, name: &str) -> (i32, Vec<u8>) {
+        call(s, request(op::LOOKUP, parent, ROOT_CALLER, &cname(name)))
+    }
+
+    #[test]
+    fn init_negotiates_the_kernel_abi() {
+        let mut s = server();
+        let mut body = [0u8; 16];
+        put_u32(&mut body, 0, 7);
+        put_u32(&mut body, 4, 38);
+        let (err, out) = call(&mut s, request(op::INIT, 0, 0, &body));
+        assert_eq!(err, 0);
+        assert_eq!(get_u32(&out, 0), p::KERNEL_MAJOR);
+        assert_eq!(get_u32(&out, 4), p::KERNEL_MINOR);
+    }
+
+    #[test]
+    fn create_write_read_round_trip_with_umask() {
+        let mut s = server();
+        let (err, entry) = call(
+            &mut s,
+            request(
+                op::CREATE,
+                FUSE_ROOT,
+                ROOT_CALLER,
+                &create_body(0o100666, 0o022, "a.txt"),
+            ),
+        );
+        assert_eq!(err, 0);
+        let file = entry_nodeid(&entry);
+        assert_ne!(file, 0);
+        // In an entry reply the attributes start at offset 40, so the mode is at 40 + 60.
+        assert_eq!(get_u32(&entry, 40 + 60), S_IFREG | 0o644, "umask applied");
+
+        let mut write = alloc::vec![0u8; 40];
+        put_u64(&mut write, 8, 0); // offset
+        write.extend_from_slice(b"hello");
+        let (err, written) = call(&mut s, request(op::WRITE, file, ROOT_CALLER, &write));
+        assert_eq!(err, 0);
+        assert_eq!(get_u32(&written, 0), 5);
+
+        let mut read = alloc::vec![0u8; 40];
+        put_u64(&mut read, 8, 0);
+        put_u32(&mut read, 16, 5);
+        let (err, data) = call(&mut s, request(op::READ, file, ROOT_CALLER, &read));
+        assert_eq!(err, 0);
+        assert_eq!(data, b"hello");
+    }
+
+    #[test]
+    fn lookup_getattr_and_missing_names() {
+        let mut s = server();
+        call(
+            &mut s,
+            request(
+                op::CREATE,
+                FUSE_ROOT,
+                ROOT_CALLER,
+                &create_body(0o100644, 0, "f"),
+            ),
+        );
+        let (err, entry) = lookup(&mut s, FUSE_ROOT, "f");
+        assert_eq!(err, 0);
+        let file = entry_nodeid(&entry);
+
+        let (err, attr_out) = call(&mut s, request(op::GETATTR, file, ROOT_CALLER, &[]));
+        assert_eq!(err, 0);
+        assert_eq!(attr_mode(&attr_out), S_IFREG | 0o644);
+
+        let (err, _) = lookup(&mut s, FUSE_ROOT, "missing");
+        assert_eq!(err, -errno::ENOENT);
+    }
+
+    #[test]
+    fn mkdir_then_readdir_lists_dot_entries_and_children() {
+        let mut s = server();
+        call(
+            &mut s,
+            request(op::MKDIR, FUSE_ROOT, ROOT_CALLER, &mkdir_body(0o755, "dir")),
+        );
+        call(
+            &mut s,
+            request(
+                op::CREATE,
+                FUSE_ROOT,
+                ROOT_CALLER,
+                &create_body(0o100644, 0, "file"),
+            ),
+        );
+
+        let mut readdir = alloc::vec![0u8; 40];
+        put_u64(&mut readdir, 8, 0);
+        put_u32(&mut readdir, 16, 4096);
+        let (err, out) = call(
+            &mut s,
+            request(op::READDIR, FUSE_ROOT, ROOT_CALLER, &readdir),
+        );
+        assert_eq!(err, 0);
+
+        let mut names = Vec::new();
+        let mut at = 0;
+        while at < out.len() {
+            let namelen = get_u32(&out, at + 16) as usize;
+            names.push(String::from_utf8(out[at + 24..at + 24 + namelen].to_vec()).unwrap());
+            at += (24 + namelen).next_multiple_of(8);
+        }
+        names.sort();
+        assert_eq!(names, [".", "..", "dir", "file"]);
+    }
+
+    fn mkdir_body(mode: u32, name: &str) -> Vec<u8> {
+        let mut body = alloc::vec![0u8; 8];
+        put_u32(&mut body, 0, mode);
+        body.extend_from_slice(&cname(name));
+        body
+    }
+
+    #[test]
+    fn permission_failures_come_back_as_errno() {
+        let mut s = server();
+        // Root's directory is 0777 in this fixture, so tighten it before a user tries.
+        s.vol.set_credentials(Credentials::root());
+        s.vol
+            .set_mode(tpt_filesystem_core::inode::ROOT_INODE, 0o755, 0)
+            .unwrap();
+        let (err, _) = call(
+            &mut s,
+            request(
+                op::CREATE,
+                FUSE_ROOT,
+                USER,
+                &create_body(0o100644, 0, "nope"),
+            ),
+        );
+        assert_eq!(err, -errno::EACCES);
+    }
+
+    #[test]
+    fn rename_unlink_and_type_errors() {
+        let mut s = server();
+        call(
+            &mut s,
+            request(
+                op::CREATE,
+                FUSE_ROOT,
+                ROOT_CALLER,
+                &create_body(0o100644, 0, "a.txt"),
+            ),
+        );
+        let mut rename = alloc::vec![0u8; 8];
+        put_u64(&mut rename, 0, FUSE_ROOT);
+        rename.extend_from_slice(&cname("a.txt"));
+        rename.extend_from_slice(&cname("b.txt"));
+        let (err, _) = call(&mut s, request(op::RENAME, FUSE_ROOT, ROOT_CALLER, &rename));
+        assert_eq!(err, 0);
+        assert_eq!(lookup(&mut s, FUSE_ROOT, "a.txt").0, -errno::ENOENT);
+        assert_eq!(lookup(&mut s, FUSE_ROOT, "b.txt").0, 0);
+
+        call(
+            &mut s,
+            request(op::MKDIR, FUSE_ROOT, ROOT_CALLER, &mkdir_body(0o755, "d")),
+        );
+        let (err, _) = call(
+            &mut s,
+            request(op::UNLINK, FUSE_ROOT, ROOT_CALLER, &cname("d")),
+        );
+        assert_eq!(err, -errno::EISDIR);
+    }
+
+    #[test]
+    fn symlink_and_readlink() {
+        let mut s = server();
+        let mut body = cname("link");
+        body.extend_from_slice(&cname("b.txt"));
+        let (err, entry) = call(&mut s, request(op::SYMLINK, FUSE_ROOT, ROOT_CALLER, &body));
+        assert_eq!(err, 0);
+        let link = entry_nodeid(&entry);
+
+        let (err, target) = call(&mut s, request(op::READLINK, link, ROOT_CALLER, &[]));
+        assert_eq!(err, 0);
+        assert_eq!(target, b"b.txt");
+    }
+
+    #[test]
+    fn xattr_size_probe_then_fetch_then_too_small() {
+        let mut s = server();
+        let (_, entry) = call(
+            &mut s,
+            request(
+                op::CREATE,
+                FUSE_ROOT,
+                ROOT_CALLER,
+                &create_body(0o100644, 0, "x"),
+            ),
+        );
+        let file = entry_nodeid(&entry);
+
+        let mut set = alloc::vec![0u8; 8];
+        put_u32(&mut set, 0, 3);
+        set.extend_from_slice(&cname("user.k"));
+        set.extend_from_slice(b"abc");
+        assert_eq!(
+            call(&mut s, request(op::SETXATTR, file, ROOT_CALLER, &set)).0,
+            0
+        );
+
+        let mut probe = alloc::vec![0u8; 8];
+        probe.extend_from_slice(&cname("user.k"));
+        let (err, size) = call(&mut s, request(op::GETXATTR, file, ROOT_CALLER, &probe));
+        assert_eq!(err, 0);
+        assert_eq!(get_u32(&size, 0), 3);
+
+        let mut fetch = alloc::vec![0u8; 8];
+        put_u32(&mut fetch, 0, 3);
+        fetch.extend_from_slice(&cname("user.k"));
+        assert_eq!(
+            call(&mut s, request(op::GETXATTR, file, ROOT_CALLER, &fetch)).1,
+            b"abc"
+        );
+
+        let mut small = alloc::vec![0u8; 8];
+        put_u32(&mut small, 0, 1);
+        small.extend_from_slice(&cname("user.k"));
+        assert_eq!(
+            call(&mut s, request(op::GETXATTR, file, ROOT_CALLER, &small)).0,
+            -errno::ERANGE
+        );
+    }
+
+    #[test]
+    fn setattr_changes_the_mode() {
+        let mut s = server();
+        let (_, entry) = call(
+            &mut s,
+            request(
+                op::CREATE,
+                FUSE_ROOT,
+                ROOT_CALLER,
+                &create_body(0o100644, 0, "m"),
+            ),
+        );
+        let file = entry_nodeid(&entry);
+
+        let mut body = alloc::vec![0u8; 88];
+        put_u32(&mut body, 0, setattr::MODE);
+        put_u32(&mut body, 68, 0o600);
+        let (err, out) = call(&mut s, request(op::SETATTR, file, ROOT_CALLER, &body));
+        assert_eq!(err, 0);
+        assert_eq!(attr_mode(&out), S_IFREG | 0o600);
+
+        // Changing the size is refused until truncation exists.
+        let mut resize = alloc::vec![0u8; 88];
+        put_u32(&mut resize, 0, setattr::SIZE);
+        put_u64(&mut resize, 16, 10);
+        assert_eq!(
+            call(&mut s, request(op::SETATTR, file, ROOT_CALLER, &resize)).0,
+            -errno::ENOSYS
+        );
+    }
+
+    #[test]
+    fn statfs_reports_the_device() {
+        let mut s = server();
+        let (err, out) = call(&mut s, request(op::STATFS, FUSE_ROOT, ROOT_CALLER, &[]));
+        assert_eq!(err, 0);
+        assert!(
+            get_u64(&out, 0) > get_u64(&out, 8),
+            "some blocks are in use"
+        );
+        assert_eq!(get_u32(&out, 40), 1024);
+    }
+
+    #[test]
+    fn forget_gets_no_reply_and_unknown_ops_are_not_implemented() {
+        let mut s = server();
+        assert_eq!(s.handle(&request(op::FORGET, 2, 0, &[0; 8])), None);
+        let (err, _) = call(&mut s, request(99, FUSE_ROOT, ROOT_CALLER, &[]));
+        assert_eq!(err, -errno::ENOSYS);
+    }
+}
