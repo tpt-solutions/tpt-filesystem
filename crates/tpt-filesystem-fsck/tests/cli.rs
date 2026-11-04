@@ -117,6 +117,52 @@ fn repair_fixes_an_orphan_and_exits_zero() {
 }
 
 #[test]
+fn repair_appends_each_change_to_the_log() {
+    let image = TempImage::new("log");
+    make_image(image.path());
+    let log = std::env::temp_dir().join(format!("tpt-fsck-log-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    {
+        let dev = FileDevice::open(image.path()).unwrap();
+        let mut store = BlockStore::open(dev).unwrap();
+        directory::remove(&mut store, 1, ROOT_INODE, "a").unwrap();
+        store.commit().unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_tpt-filesystem-fsck"))
+        .arg("--repair")
+        .arg("--log")
+        .arg(&log)
+        .arg(image.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let text = std::fs::read_to_string(&log).unwrap();
+    let _ = std::fs::remove_file(&log);
+    assert!(text.contains("repaired: subvolume 1: inode"), "{text}");
+    // The orphan also leaves the root's link count wrong, so the pass repairs two problems.
+    assert!(text.contains("pass: 2 repaired, 0 remaining"), "{text}");
+}
+
+#[test]
+fn log_without_repair_is_refused() {
+    let image = TempImage::new("nolog");
+    make_image(image.path());
+    let out = Command::new(env!("CARGO_BIN_EXE_tpt-filesystem-fsck"))
+        .arg("--log")
+        .arg("unused.txt")
+        .arg(image.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
 fn a_missing_image_exits_one() {
     let out = fsck(Path::new("definitely-not-here.img"));
     assert_eq!(out.status.code(), Some(1));
