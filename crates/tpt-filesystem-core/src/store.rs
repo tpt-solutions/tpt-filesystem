@@ -46,6 +46,10 @@ pub mod tree_id {
     pub const QUOTA: u32 = 7;
     /// Extended-attribute tree.
     pub const XATTR: u32 = 8;
+    /// Orphaned inodes: unlinked files that were still held open when the image was last
+    /// checkpointed. Keyed by inode number, with a one-byte placeholder value. Mount releases
+    /// them, since no process can still hold them after a restart.
+    pub const ORPHAN: u32 = 9;
 }
 
 const ROOT_TREE_TYPE: u64 = 0;

@@ -133,3 +133,58 @@ fn a_renamed_over_held_file_stays_readable_until_released() {
     vol.commit().unwrap();
     assert!(vol.fsck().unwrap().is_clean());
 }
+
+#[test]
+fn an_orphan_survives_a_crash_and_is_released_at_mount() {
+    let mut vol = fresh();
+    let baseline = vol.free_blocks();
+    let f = vol
+        .create(ROOT_INODE, "f", FileType::Regular, 0o644, 2)
+        .unwrap();
+    vol.write(f, 0, &[5u8; 4 * BLOCK], 2).unwrap();
+    vol.commit().unwrap();
+
+    // Unlinked while held, then the image is checkpointed and the process dies with the hold.
+    vol.hold(f).unwrap();
+    vol.unlink(ROOT_INODE, "f", 3).unwrap();
+    vol.commit().unwrap();
+    let dev = vol.into_device();
+
+    let mut vol = Volume::open(dev).unwrap();
+    assert!(
+        vol.fsck().unwrap().is_clean(),
+        "a recorded orphan is pending, not damage"
+    );
+    assert!(
+        vol.getattr(f).unwrap().is_some(),
+        "inspection releases nothing"
+    );
+
+    assert_eq!(vol.recover_orphans().unwrap(), 1);
+    assert!(vol.getattr(f).unwrap().is_none());
+    assert_eq!(vol.free_blocks(), baseline, "its blocks are back");
+    assert!(vol.fsck().unwrap().is_clean());
+}
+
+#[test]
+fn a_released_orphan_leaves_no_record_behind() {
+    let mut vol = fresh();
+    let f = vol
+        .create(ROOT_INODE, "f", FileType::Regular, 0o644, 2)
+        .unwrap();
+    vol.write(f, 0, &[5u8; BLOCK], 2).unwrap();
+    vol.commit().unwrap();
+
+    vol.hold(f).unwrap();
+    vol.unlink(ROOT_INODE, "f", 3).unwrap();
+    vol.commit().unwrap();
+    vol.unhold(f).unwrap();
+    vol.commit().unwrap();
+    let mut vol = Volume::open(vol.into_device()).unwrap();
+    assert_eq!(
+        vol.recover_orphans().unwrap(),
+        0,
+        "nothing was left to release"
+    );
+    assert!(vol.fsck().unwrap().is_clean());
+}

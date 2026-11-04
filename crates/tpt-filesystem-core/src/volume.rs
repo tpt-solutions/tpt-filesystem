@@ -1529,8 +1529,9 @@ impl<D: BlockDevice> Volume<D> {
     /// last name, so a process that still has it open can read and write it. The FUSE driver
     /// holds a file from open or create until release.
     ///
-    /// Holds are kept in memory, not on disk. A file that is orphaned and still held when the
-    /// image is closed is left unreachable on disk, and `fsck` reports it as an orphan.
+    /// Holds are kept in memory. A file that is orphaned while held is recorded on disk at the
+    /// next checkpoint, so a crash does not leak it. [`Volume::recover_orphans`] releases it
+    /// when the image is next mounted.
     pub fn hold(&mut self, ino: u64) -> Result<()> {
         self.existing(ino)?;
         *self.held.entry(ino).or_insert(0) += 1;
@@ -1547,9 +1548,43 @@ impl<D: BlockDevice> Volume<D> {
             }
         }
         if !self.held.contains_key(&ino) && self.orphans.remove(&ino) {
+            self.set_orphan_record(ino, false)?;
             self.release_inode(ino)?;
         }
         Ok(())
+    }
+
+    /// Adds or removes the on-disk orphan record of inode `ino`.
+    fn set_orphan_record(&mut self, ino: u64, present: bool) -> Result<()> {
+        let mut tree = self.store.get_tree(tree_id::ORPHAN, self.subvolume)?;
+        if present {
+            btree::insert(&mut self.store, &mut tree, Key::from(ino), &[1])?;
+        } else {
+            btree::delete(&mut self.store, &mut tree, Key::from(ino))?;
+        }
+        self.store.put_tree(tree_id::ORPHAN, self.subvolume, &tree)
+    }
+
+    /// Releases the orphans that the last checkpoint recorded, and checkpoints the result.
+    ///
+    /// An orphan is recorded when it is unlinked while held, so that a crash cannot leak it.
+    /// After a restart no process can still hold one, so its blocks are freed here. Call this
+    /// when the image is mounted for use, and not when it is only inspected, since it writes.
+    /// Returns how many orphans were released. Needs a writable subvolume.
+    pub fn recover_orphans(&mut self) -> Result<u64> {
+        let tree = self.store.get_tree(tree_id::ORPHAN, self.subvolume)?;
+        let inos: Vec<u64> = btree::range(&mut self.store, &tree, 0, Key::MAX)?
+            .into_iter()
+            .map(|(key, _)| key as u64)
+            .collect();
+        for &ino in &inos {
+            if self.getattr(ino)?.is_some() {
+                self.release_inode(ino)?;
+            }
+            self.set_orphan_record(ino, false)?;
+        }
+        self.commit()?;
+        Ok(inos.len() as u64)
     }
 
     /// Disposes of an inode whose link count has just reached zero. It is released now, unless
@@ -1559,6 +1594,7 @@ impl<D: BlockDevice> Volume<D> {
         if self.held.contains_key(&node.number) {
             inode::put(&mut self.store, self.subvolume, node)?;
             self.orphans.insert(node.number);
+            self.set_orphan_record(node.number, true)?;
             Ok(())
         } else {
             self.release_inode(node.number)

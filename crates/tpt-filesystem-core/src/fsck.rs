@@ -407,9 +407,18 @@ fn check_subvolume<D: BlockDevice>(
         }
     }
 
+    // Inodes on the orphan list are unlinked by design: they wait for mount to release them.
+    let orphan_tree = store.get_tree(tree_id::ORPHAN, subvol)?;
+    let pending: BTreeSet<u64> = btree::range(store, &orphan_tree, 0, Key::MAX)?
+        .into_iter()
+        .map(|(key, _)| key as u64)
+        .collect();
     for (&ino, node) in &inodes {
         let linked = names.get(&ino).copied().unwrap_or(0);
         if ino != ROOT_INODE && linked == 0 {
+            if pending.contains(&ino) {
+                continue;
+            }
             report.problems.push(Problem::OrphanInode {
                 subvolume: subvol,
                 inode: ino,
