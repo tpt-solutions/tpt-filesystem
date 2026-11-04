@@ -90,6 +90,51 @@ fn snapshots_are_listed_and_deleted() {
 }
 
 #[test]
+fn attr_sets_and_shows_the_flags_of_an_inode() {
+    let image = TempImage::new("attr");
+    make_image(image.path());
+    let ino = {
+        let mut vol = Volume::open(FileDevice::open(image.path()).unwrap()).unwrap();
+        let a = vol
+            .create(ROOT_INODE, "a", FileType::Regular, 0o644, 0)
+            .unwrap();
+        vol.commit().unwrap();
+        a
+    };
+    let target = ino.to_string();
+
+    let set = tpt_fs(&[
+        path_arg(image.path()),
+        "attr",
+        "set",
+        &target,
+        "immutable",
+        "nodump",
+    ]);
+    assert!(set.status.success(), "{}", stdout(&set));
+    assert!(
+        stdout(&set).contains("immutable nodump"),
+        "{}",
+        stdout(&set)
+    );
+
+    let show = tpt_fs(&[path_arg(image.path()), "attr", "show", &target]);
+    assert!(show.status.success());
+    assert_eq!(
+        stdout(&show).trim(),
+        format!("inode {ino}: immutable nodump")
+    );
+
+    let cleared = tpt_fs(&[path_arg(image.path()), "attr", "set", &target, "none"]);
+    assert!(cleared.status.success());
+    assert!(stdout(&cleared).contains("none"));
+
+    let bad = tpt_fs(&[path_arg(image.path()), "attr", "set", &target, "sparkly"]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown flag sparkly"));
+}
+
+#[test]
 fn quota_report_and_owner_show_print_json() {
     let image = TempImage::new("json-quota");
     make_image(image.path());

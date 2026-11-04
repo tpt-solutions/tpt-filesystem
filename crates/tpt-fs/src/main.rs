@@ -17,7 +17,12 @@
 //! tpt-fs IMAGE receive NAME < stream
 //! tpt-fs IMAGE defrag
 //! tpt-fs IMAGE repair-data
+//! tpt-fs IMAGE attr show INODE
+//! tpt-fs IMAGE attr set INODE immutable|append-only|nodump|none ...
 //! ```
+//!
+//! `attr` shows or sets the attribute flags of a file, by inode number. Setting the protected
+//! flags (immutable, append-only) is allowed because the command runs as root.
 //!
 //! `repair-data` rewrites damaged data blocks of the default subvolume from the first
 //! snapshot copy that verifies. It exits with status 1 if some damage has no good copy.
@@ -39,6 +44,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use tpt_filesystem_core::block::FileDevice;
+use tpt_filesystem_core::inode::{FLAG_APPEND_ONLY, FLAG_IMMUTABLE, FLAG_NODUMP};
 use tpt_filesystem_core::quota::{Owner, Quota, UNLIMITED};
 use tpt_filesystem_core::send::{receive, send};
 use tpt_filesystem_core::subvolume::SubvolumeInfo;
@@ -59,7 +65,9 @@ const USAGE: &str = "usage:
   tpt-fs IMAGE send NAME [--base BASE] > stream
   tpt-fs IMAGE receive NAME < stream
   tpt-fs IMAGE defrag
-  tpt-fs IMAGE repair-data";
+  tpt-fs IMAGE repair-data
+  tpt-fs IMAGE attr show INODE
+  tpt-fs IMAGE attr set INODE immutable|append-only|nodump|none ...";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -84,6 +92,7 @@ fn run(args: &[String]) -> Result<(), String> {
     match rest {
         [cmd, sub, tail @ ..] if cmd == "subvolume" => subvolume(image, sub, tail),
         [cmd, sub, tail @ ..] if cmd == "quota" => quota(image, sub, tail),
+        [cmd, sub, tail @ ..] if cmd == "attr" => attr(image, sub, tail),
         [cmd, size] if cmd == "grow" => grow(image, size),
         [cmd, name, tail @ ..] if cmd == "send" => send_stream(image, name, tail),
         [cmd, name] if cmd == "receive" => receive_stream(image, name),
@@ -320,6 +329,75 @@ fn quota(image: &Path, sub: &str, tail: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(USAGE.into()),
+    }
+}
+
+/// `attr show INODE` and `attr set INODE NAME...`, for the attribute flags of a file. Names are
+/// `immutable`, `append-only` and `nodump`, or `none` to clear them all. Setting the protected
+/// flags needs root, which this command runs as.
+fn attr(image: &Path, sub: &str, tail: &[String]) -> Result<(), String> {
+    let [inode, names @ ..] = tail else {
+        return Err(USAGE.into());
+    };
+    let ino = parse_u64(inode)?;
+    match sub {
+        "show" => {
+            if !names.is_empty() {
+                return Err(USAGE.into());
+            }
+            let mut vol = open(image)?;
+            let node = vol
+                .getattr(ino)
+                .map_err(err)?
+                .ok_or_else(|| format!("no inode {ino}"))?;
+            println!("inode {ino}: {}", flag_names(node.flags));
+            Ok(())
+        }
+        "set" => {
+            let mut flags = 0;
+            for name in names {
+                flags |= match name.as_str() {
+                    "immutable" => FLAG_IMMUTABLE,
+                    "append-only" => FLAG_APPEND_ONLY,
+                    "nodump" => FLAG_NODUMP,
+                    "none" => 0,
+                    other => return Err(format!("unknown flag {other}")),
+                };
+            }
+            let mut vol = open(image)?;
+            vol.set_flags(ino, flags, now_nanos()?).map_err(err)?;
+            vol.commit().map_err(err)?;
+            println!("inode {ino}: {}", flag_names(flags));
+            Ok(())
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+/// The current time in nanoseconds since the Unix epoch, for changes the command makes.
+fn now_nanos() -> Result<u64, String> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("system clock is before 1970: {e}"))?
+        .as_nanos() as u64)
+}
+
+/// The names of the attribute flags set in `flags`, or `none`.
+fn flag_names(flags: u32) -> String {
+    let mut names = Vec::new();
+    if flags & FLAG_IMMUTABLE != 0 {
+        names.push("immutable");
+    }
+    if flags & FLAG_APPEND_ONLY != 0 {
+        names.push("append-only");
+    }
+    if flags & FLAG_NODUMP != 0 {
+        names.push("nodump");
+    }
+    if names.is_empty() {
+        "none".into()
+    } else {
+        names.join(" ")
     }
 }
 
