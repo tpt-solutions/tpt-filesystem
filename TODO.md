@@ -9,11 +9,9 @@ Status key: `[x]` done · `[ ]` open · *(publishing)* excluded from this pass �
 ## Open questions / blockers
 - [x] tpt-proof git URL, branch/tag, and minimum version — `https://github.com/tpt-solutions/tpt-proof`, pinned to commit `7476fbf` (work in progress; the pin is bumped deliberately). Only the kernel and contract crates are used, because the facade pulls in `syn` and `unicode-ident` (AND Unicode-3.0), which the MIT-only policy rejects (see `deny.toml`)
 - [ ] GitHub org/repo name and visibility *(publishing)*
-- [ ] Minimum supported Rust version (MSRV); edition 2024 is set, `rust-version` is not
+- [x] Minimum supported Rust version: `rust-version = "1.88"` in the workspace, inherited by every crate. Verified with `cargo +1.88` (workspace tests and the proofs crate build). 1.85 is not enough: let-chains and newer std APIs are used
 - [ ] Confirm `zstd` crate / bundled libzstd licensing is acceptable (BSD elected)
 - [ ] Verify every SPDX string in SPEC.md section 17 against crate metadata (needed before adding deps)
-- [ ] Security contact address for SECURITY.md (placeholder in file)
-- [ ] Code of conduct contact address for CODE_OF_CONDUCT.md (placeholder in file)
 
 ## Phase 0 – Project setup & legal
 - [x] `git init` (local repository, no commits yet)
@@ -25,9 +23,7 @@ Status key: `[x]` done · `[ ]` open · *(publishing)* excluded from this pass �
 - [x] Root `Cargo.toml` workspace; `license = "MIT OR Apache-2.0"`, `authors`/`repository`
 - [x] `rust-toolchain.toml`, `rustfmt.toml`, clippy config (lints in workspace `Cargo.toml`)
 - [x] `README.md` (overview, build, license section with standard dual-license wording)
-- [x] `CONTRIBUTING.md` (inbound = outbound dual license, DCO sign-off policy)
-- [x] `SECURITY.md` (vulnerability reporting; contact is a placeholder)
-- [x] `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1 by reference; contact is a placeholder)
+- [x] `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md` — added, then removed on the owner's instruction (policy files are not kept in this repo)
 - [x] `DEPENDENCIES.md` (crate, SPDX, elected license)
 - [x] `deny.toml` (allow MIT only; GPL/AGPL/CDDL implicitly denied; bans warn)
 - [x] CI: build + test matrix (Linux, macOS, Windows) — written; not yet run on GitHub
@@ -78,10 +74,10 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [~] `mkfs`: format device/image, create empty trees, root directory — `mkfs.rs` `format()` creates the superblock and empty intent log; the root directory is created by `Volume::create_root` (not by `format`); `tpt-filesystem-mkfs` binary (`crates/tpt-filesystem-mkfs`) formats an image with a root directory; refuses to overwrite without `--force`; sizes take K/M/G suffixes. Its randomness is the process hash seed, not an OS CSPRNG (see the `random_array` doc comment)
 - [x] Block-size configurability (512 B – 64 KiB) tested — 512 in store tests, 1 KiB to 64 KiB remount in `tests/loopback.rs`
 - [x] Tests: `tests/loopback.rs` (file-backed images) — remount at block sizes 1 KiB, 4 KiB and 64 KiB; mixed sync and commit; stable reopen; a full device reports `NoSpace`
-- [x] Tests: `tests/crash_recovery.rs` — a device that drops every write after a chosen count is swept across every write point of a six-step workload. Each crash point must mount and match a durable state (the last completed point, or the one in progress). **Limit:** whole-write loss only; torn writes inside one block are not modelled
+- [x] Tests: `tests/crash_recovery.rs` — a device that drops every write after a chosen count is swept across every write point of a six-step workload. Each crash point must mount and match a durable state (the last completed point, or the one in progress). **Limit:** whole-write loss only here; torn writes are covered by `tests/torn_writes.rs`
 - [x] Tests: `tests/corruption.rs` — one damaged superblock copy is tolerated; both copies damaged is `NoValidSuperblock`; a damaged root-tree node fails mount; truncated devices fail; every sampled single-byte flip mounts or errors without panicking.
-- [ ] Proofs: `proofs/btree.rs` (balance), `proofs/cow.rs` (atomicity), `proofs/checksum.rs` *(blocked: needs tpt-proof)*
-- [ ] Layer 1 refined types for block indices/sizes/state machine *(blocked: needs tpt-proof)*
+- [ ] Proofs: `proofs/btree.rs` (balance), `proofs/cow.rs` (atomicity), `proofs/checksum.rs` *(not started; tpt-proof is already a dependency, so this is not blocked)*
+- [ ] Layer 1 refined types for block indices/sizes/state machine *(not started)*
 - [~] Layer 2 contracts — four verification conditions are discharged by z3 and reported as `unsat` (not kernel-checked): allocator split and free merge, the extent acceptance rule, and the first data block (`crates/tpt-filesystem-proofs`). Conformance tests check the real allocator and extent decoder. **Not done:** conditions on the B-tree and checksum code, and an automatic link from a condition to the code (tpt-proof does not translate MIR yet)
 - [ ] Layer 4 runtime assertions in debug builds
 - [ ] Bounds-safety review; `#![forbid(unsafe_code)]` where possible, audit remaining `unsafe` (workspace currently `unsafe_code = "deny"`)
@@ -93,11 +89,11 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [x] `symlink.rs` and `hardlink.rs` — `Volume::symlink`, `readlink`, `link`; hard-link data freed only with the last name; directories refused for hard links; symlink targets stored inline (limit about 190 bytes at 1 KiB blocks)
 - [x] `special.rs` (devices, FIFOs, sockets) — `Volume::mknod` for character and block devices, FIFOs and sockets; device numbers kept inline; device nodes need root; reading or writing a special file is refused (SPEC B28). 6 tests in `tests/special.rs`, plus the `FileType` mapping unit test. **Not done:** device I/O itself (it belongs to the FUSE layer or a kernel module)
 - [x] Rename — `Volume::rename` follows POSIX: same-name and same-inode no-ops, replacement with type rules and link/data release, a directory cannot move into its own subtree, nlink moves between parents, permission checks on both directories, and every check runs before any change (SPEC B23). 11 tests in `tests/rename.rs`, including replacement with no leaked blocks and remount
-- [ ] Nanosecond timestamps (atime/mtime/ctime/btime)
-- [ ] File attributes (immutable, append-only, no-dump)
+- [x] Nanosecond timestamps (atime/mtime/ctime/btime) — stored and reported in nanoseconds (`inode.rs`, FUSE `attr.rs`, `set_times`); FUSE tests cover explicit nanosecond values
+- [~] File attributes (immutable, append-only, no-dump) — `Volume::set_flags` sets them (Linux values, `inode.rs`). Immutable refuses every change, including directory entries, and append-only allows writes only at or past the end. Setting or clearing the protected flags needs root, and the owner may set no-dump. Tests in `tests/attributes.rs`. **Not done:** FUSE flags ioctls (`chattr`), a `tpt-fs` command, and a per-file check in the FUSE layer's setattr path
 - [ ] Sparse files; inline data for small files
 - [x] Hash-based directory indexing — directories are a SipHash-keyed B-tree with collision buckets (SPEC B2, B3); no htree
-- [~] FUSE driver (`crates/tpt-filesystem-fuse`, uncommitted) — speaks the kernel FUSE protocol (ABI 7.31) directly, with no third-party crates (SPEC B29). Done: the protocol codec (`protocol`), a dispatcher over `Volume` (`server`) covering lookup, getattr, setattr (chmod, chown), readlink, symlink, mknod, mkdir, create, unlink, rmdir, rename, link, open, read, write, flush, release, fsync, opendir, readdir, releasedir, statfs, xattrs, access, init, destroy. Verified: 22 tests on Windows (protocol offsets, round trips through an in-memory volume, errors, permissions); type-checks and clippy-clean for `aarch64-unknown-linux-gnu`. **Not verified:** the mount itself (`mount.rs`) has not run against a Linux kernel; it needs a Linux host, root, and `/dev/fuse`. **Gaps:** `..` lists the directory itself (directories store no parent pointer, a format decision); `access` leaves checks to each operation; writes capped at 128 KiB; no `fusermount` helper, so mounting needs root.
+- [~] FUSE driver (`crates/tpt-filesystem-fuse`) — speaks the kernel FUSE protocol (ABI 7.31) directly, with no third-party crates (SPEC B29). Done: the protocol codec (`protocol`), a dispatcher over `Volume` (`server`) covering lookup, getattr, setattr (chmod, chown), readlink, symlink, mknod, mkdir, create, unlink, rmdir, rename, link, open, read, write, flush, release, fsync, opendir, readdir, releasedir, statfs, xattrs, access, init, destroy. Verified: 22 tests on Windows (protocol offsets, round trips through an in-memory volume, errors, permissions); type-checks and clippy-clean for `aarch64-unknown-linux-gnu`. **Not verified:** the mount itself (`mount.rs`) has not run against a Linux kernel; it needs a Linux host, root, and `/dev/fuse`. **Gaps:** `..` lists the directory itself (directories store no parent pointer, a format decision); `access` leaves checks to each operation; writes capped at 128 KiB; no `fusermount` helper, so mounting needs root.
 - [x] setattr stores access and modification times (`utimensat`, `Volume::set_times`, owner or root only; FUSE tests cover explicit times and nanoseconds)
 - [ ] Mount options, unmount handling, `fsync` → intent log
 - [ ] POSIX conformance suite (pjdfstest / fstest) on Linux
@@ -140,7 +136,7 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [ ] Device add/remove/replace/list; failure handling
 - [~] Quota tree; subvolume quotas — done: a quota record per subvolume in the quota tree, limiting data blocks and inodes, enforced when blocks and inodes are added and released when they are removed. Turning a quota on counts current usage. Only root sets quotas. `fsck` checks the counters, and repair fixes them (SPEC B37). Tests in `tests/quota.rs`. **Not done:** user and group quotas, and quota for tree nodes
 - [~] `tpt-fs quota show/set/clear` — done in `crates/tpt-fs` (JSON with `--json`). **Not done:** `enable`, `query` and `report` as separate verbs, and per-user reports
-- [ ] Send/receive (full + incremental)
+- [x] Send/receive (full + incremental) — `send.rs`, `tpt-fs send` and `receive`. Path-based stream: a full stream rebuilds a subvolume, and an incremental stream applies changes to a base snapshot with the same manifest digest. Receive checks the digest of the rebuilt tree and deletes a partial subvolume on failure. Tests in `tests/send_receive.rs`. **Not done:** streams that keep hard links and inode numbers (a block-level format)
 - [~] Online grow; offline shrink — grow is done (`Volume::grow`, `tpt-fs IMAGE grow SIZE`): the device must be large enough, the new blocks are free after a commit, and the new space takes data (tests in `tests/grow.rs`). **Not done:** shrink
 - [ ] Reflinks (shared extents)
 - [ ] Defrag tool
@@ -157,10 +153,10 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [ ] Stress testing (xfstests)
 
 ## Phase 7 – Production hardening
-- [~] Fuzzing (on-disk parsers, B-Tree, intent log) — a seeded randomized model test (`tests/model.rs`) runs 12 seeds of 800 operations against a model, checking contents, the consistency checker, and remounts after every checkpoint. **Not done:** coverage-guided fuzzing (cargo-fuzz) of the parsers
-- [ ] Fault injection (I/O errors, torn writes, power loss)
+- [~] Fuzzing (on-disk parsers, B-Tree, intent log) — a seeded randomized model test (`tests/model.rs`) runs 12 seeds of 800 operations against a model, checking contents, the consistency checker, and remounts after every checkpoint. `tests/robustness.rs` feeds random streams to receive, and randomly damaged images to mount, scrub and fsck, and requires errors rather than panics. **Not done:** coverage-guided fuzzing (cargo-fuzz) of the parsers, which needs a host where libFuzzer runs
+- [~] Fault injection — done: power loss at every write point (`crash_recovery.rs`); I/O errors, with one failed write at every point and one failed read at every point during mount (`tests/io_faults.rs`). Torn writes: `tests/torn_writes.rs` tears every write point, and the image must mount, scrub clean and pass fsck. **Not done:** a device that fails for good (not once)
 - [ ] Long-running stability tests
-- [~] Documentation: user guide done (`docs/USER_GUIDE.md`: tools, limits, durability). **Not done:** admin guide, man pages, architecture docs
+- [~] Documentation: user guide (`docs/USER_GUIDE.md`), admin guide (`docs/ADMIN_GUIDE.md`: checks, recovery after crashes and I/O errors, quotas, backup) and architecture (`docs/ARCHITECTURE.md`: layers, on-disk structure, commit model, failure behaviour) are done. **Not done:** man pages
 - [ ] Clear error messages and helpful CLI output
 - [ ] Bug bounty program
 - [ ] Community beta testing

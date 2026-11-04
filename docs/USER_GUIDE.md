@@ -115,6 +115,30 @@ The API (not yet a command) offers:
 
 Snapshots are not shared copy-on-write yet, so they are not instant.
 
+## Send and receive
+
+`send` writes a subvolume to stdout as a stream. `receive` creates a new writable subvolume
+from a stream on stdin.
+
+```bash
+tpt-fs disk.img subvolume snapshot nightly
+tpt-fs disk.img send nightly > nightly.tpt
+tpt-fs other.img receive nightly < nightly.tpt
+```
+
+With `--base`, `send` writes only the changes since that snapshot, and `receive` applies them
+to a base of the same name and contents on the receiving image:
+
+```bash
+tpt-fs disk.img send tonight --base nightly > tonight.tpt
+tpt-fs other.img receive tonight < tonight.tpt
+```
+
+A receive checks the digest of the tree it builds against the one in the stream, and refuses
+a damaged, truncated or mismatched stream. A failed receive deletes its partial subvolume.
+Streams hold regular files, directories and symbolic links. Devices, FIFOs and sockets are
+refused, and hard links are sent as separate copies.
+
 ## Durability
 
 Changes are durable after `sync` (logged) or `commit` (checkpointed). A crash loses changes
@@ -124,8 +148,10 @@ block.
 
 ## Known gaps
 
-- No multi-device support, send/receive, shrink, reflinks, or defragmentation.
+- No multi-device support, shrink, reflinks, or defragmentation.
 - Compression is deferred (SPEC B38): one physical block per logical block means compressing a block saves no space. Only the block cache exists (4096 blocks by default).
 - Metadata is not repaired. `fsck --repair` fixes only what has one right answer (SPEC B42).
 - Quotas are per subvolume: user and group quotas are not built.
+- File attribute flags (immutable, append-only, no-dump) work through the library, but there
+  is no `tpt-fs` command or FUSE flags ioctl for them yet.
 - Writes are serialized (`SharedVolume`), not parallel.
