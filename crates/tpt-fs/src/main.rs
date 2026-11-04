@@ -16,7 +16,11 @@
 //! tpt-fs IMAGE send NAME [--base BASE] > stream
 //! tpt-fs IMAGE receive NAME < stream
 //! tpt-fs IMAGE defrag
+//! tpt-fs IMAGE repair-data
 //! ```
+//!
+//! `repair-data` rewrites damaged data blocks of the default subvolume from the first
+//! snapshot copy that verifies. It exits with status 1 if some damage has no good copy.
 //!
 //! Subvolume, snapshot and quota commands act on the default subvolume, which is where the
 //! image mounts. `grow` extends the image file to `BYTES` (a K, M or G suffix is allowed) and
@@ -54,7 +58,8 @@ const USAGE: &str = "usage:
   tpt-fs IMAGE grow BYTES
   tpt-fs IMAGE send NAME [--base BASE] > stream
   tpt-fs IMAGE receive NAME < stream
-  tpt-fs IMAGE defrag";
+  tpt-fs IMAGE defrag
+  tpt-fs IMAGE repair-data";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -83,7 +88,34 @@ fn run(args: &[String]) -> Result<(), String> {
         [cmd, name, tail @ ..] if cmd == "send" => send_stream(image, name, tail),
         [cmd, name] if cmd == "receive" => receive_stream(image, name),
         [cmd] if cmd == "defrag" => defrag(image),
+        [cmd] if cmd == "repair-data" => repair_data(image),
         _ => Err(USAGE.into()),
+    }
+}
+
+/// Rewrites damaged data blocks of the default subvolume from snapshots that verify. Exits
+/// with an error when some damage has no good copy.
+fn repair_data(image: &Path) -> Result<(), String> {
+    let mut vol = open(image)?;
+    let report = vol
+        .repair_from_snapshots()
+        .map_err(|e| format!("cannot repair {}: {e}", image.display()))?;
+    vol.commit().map_err(err)?;
+    for (ino, index) in &report.unrepairable {
+        println!("unrepairable: inode {ino}, block {index}: no snapshot has a good copy");
+    }
+    println!(
+        "repaired {} blocks, {} unrepairable",
+        report.repaired.len(),
+        report.unrepairable.len()
+    );
+    if report.unrepairable.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} blocks cannot be repaired from snapshots",
+            report.unrepairable.len()
+        ))
     }
 }
 

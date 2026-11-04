@@ -4,8 +4,11 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use tpt_filesystem_core::block::FileDevice;
+use tpt_filesystem_core::block::{BlockDevice, FileDevice};
+use tpt_filesystem_core::extent;
+use tpt_filesystem_core::inode::{FileType, ROOT_INODE};
 use tpt_filesystem_core::mkfs::{FormatOptions, format};
+use tpt_filesystem_core::store::BlockStore;
 use tpt_filesystem_core::volume::Volume;
 
 /// A temporary image, removed when dropped.
@@ -84,6 +87,39 @@ fn snapshots_are_listed_and_deleted() {
     );
     let listed = stdout(&tpt_fs(&[img, "subvolume", "list"]));
     assert!(!listed.contains("nightly"), "{listed}");
+}
+
+#[test]
+fn repair_data_passes_a_healthy_image_and_reports_damage_without_a_copy() {
+    let image = TempImage::new("repair-data");
+    make_image(image.path());
+    let file = {
+        let mut vol = Volume::open(FileDevice::open(image.path()).unwrap()).unwrap();
+        let a = vol
+            .create(ROOT_INODE, "a", FileType::Regular, 0o644, 0)
+            .unwrap();
+        vol.write(a, 0, &[7u8; 1024], 0).unwrap();
+        vol.commit().unwrap();
+        a
+    };
+
+    let healthy = tpt_fs(&[path_arg(image.path()), "repair-data"]);
+    assert!(healthy.status.success(), "{}", stdout(&healthy));
+    assert!(stdout(&healthy).contains("repaired 0 blocks, 0 unrepairable"));
+
+    // Damage the file's block behind the volume's back. There is no snapshot to repair from.
+    {
+        let mut store = BlockStore::open(FileDevice::open(image.path()).unwrap()).unwrap();
+        let block = extent::lookup(&mut store, 1, file, 0).unwrap().unwrap();
+        let mut dev = store.into_device();
+        dev.write_at(block.physical * 1024 + 5, &[0xEE]).unwrap();
+    }
+
+    let damaged = tpt_fs(&[path_arg(image.path()), "repair-data"]);
+    assert_eq!(damaged.status.code(), Some(1));
+    let text = stdout(&damaged);
+    assert!(text.contains("unrepairable: inode"), "{text}");
+    assert!(text.contains("1 unrepairable"), "{text}");
 }
 
 #[test]
