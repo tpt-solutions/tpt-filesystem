@@ -122,7 +122,7 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 ## Phase 4 – Performance (`tpt-filesystem-bench`)
 - [ ] `compression.rs` LZ4 and Zstd; per-file / per-subvolume / per-block — **deferred** (SPEC B38). Compressing one block inside its own physical block saves no space here, because each logical block takes one physical block. A useful version needs sub-block packing or run compression, which is a design step of its own. `lz4_flex` 0.14 (MIT, no dependencies with default features off) is the chosen crate; zstd is deferred until its C library is reviewed
 - [~] `cache.rs` block cache with LRU eviction — done: caches node and data blocks by number, 4096 blocks by default (`BlockStore::set_cache_capacity`, `cache_stats`); every store write drops the cached copy first (test: repeated reads hit, a rewrite is seen). **Not done:** a byte-sized default (256 MiB in the spec), and the cache is not yet tuned or measured against a workload
-- [ ] Extent cache (per-inode, 64 entries default)
+- [~] Extent cache — `extent::lookup` results are cached by (subvolume, inode, block), misses included, in `extent::LookupCache`. A subvolume's entries are dropped whenever its extent tree is written (`BlockStore::put_tree`), so no cached answer outlives its tree. The cache clears in full at 4096 entries. Tests in `tests/extent_cache.rs` check hits on a repeated read, and no stale data after a rewrite, a truncate, or a remount. **Not done:** the 64-entries-per-inode layout in the spec, LRU eviction, and tuning against a workload (`tpt-filesystem-bench` does not report hits yet)
 - [ ] Page cache coherency and invalidation on commit
 - [ ] Read-ahead and B-Tree sibling prefetch
 - [ ] Delayed allocation
