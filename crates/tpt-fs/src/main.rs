@@ -10,21 +10,29 @@
 //! tpt-fs IMAGE quota set [--blocks N] [--inodes N]
 //! tpt-fs IMAGE quota clear
 //! tpt-fs IMAGE grow BYTES
+//! tpt-fs IMAGE send NAME [--base BASE] > stream
+//! tpt-fs IMAGE receive NAME < stream
 //! ```
 //!
 //! Subvolume, snapshot and quota commands act on the default subvolume, which is where the
 //! image mounts. `grow` extends the image file to `BYTES` (a K, M or G suffix is allowed) and
-//! then the filesystem. Every change is checkpointed before the command exits. Run these on an
-//! unmounted image.
+//! then the filesystem. Every change is checkpointed before the command exits.
+//!
+//! `send` writes a subvolume to stdout as a stream. With `--base`, it writes only the changes
+//! since that snapshot. `receive` reads a stream from stdin into a new writable subvolume
+//! named `NAME`. A failed receive removes its partial subvolume. Run these on an unmounted
+//! image.
 //!
 //! Exit status: 0 on success, 1 on any error (the message goes to stderr).
 
 use std::fs::OpenOptions;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
 use tpt_filesystem_core::block::FileDevice;
 use tpt_filesystem_core::quota::{Quota, UNLIMITED};
+use tpt_filesystem_core::send::{receive, send};
 use tpt_filesystem_core::subvolume::SubvolumeInfo;
 use tpt_filesystem_core::volume::{SubvolumeUsage, Volume};
 
@@ -36,7 +44,9 @@ const USAGE: &str = "usage:
   tpt-fs IMAGE quota show [--json]
   tpt-fs IMAGE quota set [--blocks N] [--inodes N]
   tpt-fs IMAGE quota clear
-  tpt-fs IMAGE grow BYTES";
+  tpt-fs IMAGE grow BYTES
+  tpt-fs IMAGE send NAME [--base BASE] > stream
+  tpt-fs IMAGE receive NAME < stream";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -62,8 +72,57 @@ fn run(args: &[String]) -> Result<(), String> {
         [cmd, sub, tail @ ..] if cmd == "subvolume" => subvolume(image, sub, tail),
         [cmd, sub, tail @ ..] if cmd == "quota" => quota(image, sub, tail),
         [cmd, size] if cmd == "grow" => grow(image, size),
+        [cmd, name, tail @ ..] if cmd == "send" => send_stream(image, name, tail),
+        [cmd, name] if cmd == "receive" => receive_stream(image, name),
         _ => Err(USAGE.into()),
     }
+}
+
+/// Looks up a subvolume id by name.
+fn subvolume_named(vol: &mut Volume<FileDevice>, name: &str) -> Result<u64, String> {
+    vol.subvolumes()
+        .map_err(err)?
+        .into_iter()
+        .find(|s| s.name == name)
+        .map(|s| s.id)
+        .ok_or_else(|| format!("no subvolume named {name}"))
+}
+
+fn send_stream(image: &Path, name: &str, tail: &[String]) -> Result<(), String> {
+    let base_name = match tail {
+        [] => None,
+        [flag, base] if flag == "--base" => Some(base.as_str()),
+        _ => return Err(USAGE.into()),
+    };
+    let dev =
+        FileDevice::open(image).map_err(|e| format!("cannot open {}: {e}", image.display()))?;
+    let mut listing = Volume::open(dev).map_err(err)?;
+    let id = subvolume_named(&mut listing, name)?;
+    let base = match base_name {
+        Some(base) => Some(subvolume_named(&mut listing, base)?),
+        None => None,
+    };
+    let dev = listing.into_device();
+
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    send(dev, id, base, &mut out).map_err(err)?;
+    out.flush()
+        .map_err(|e| format!("cannot write the stream: {e}"))
+}
+
+fn receive_stream(image: &Path, name: &str) -> Result<(), String> {
+    let dev =
+        FileDevice::open(image).map_err(|e| format!("cannot open {}: {e}", image.display()))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("system clock is before 1970: {e}"))?
+        .as_nanos() as u64;
+    let stdin = std::io::stdin();
+    let mut input = BufReader::new(stdin.lock());
+    receive(dev, name, &mut input, now).map_err(|(error, _)| err(error))?;
+    println!("received subvolume {name}");
+    Ok(())
 }
 
 fn open(image: &Path) -> Result<Volume<FileDevice>, String> {
