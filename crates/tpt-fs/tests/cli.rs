@@ -87,6 +87,36 @@ fn snapshots_are_listed_and_deleted() {
 }
 
 #[test]
+fn errors_name_the_command_and_the_subvolume() {
+    let source = TempImage::new("errors-source");
+    make_image(source.path());
+    let target = TempImage::new("errors-target");
+    make_image(target.path());
+
+    let sent = Command::new(env!("CARGO_BIN_EXE_tpt-fs"))
+        .args([path_arg(source.path()), "send", "default"])
+        .output()
+        .unwrap();
+    assert!(sent.status.success());
+    let stream = std::env::temp_dir().join(format!("tpt-fs-stream-{}.tpt", std::process::id()));
+    std::fs::write(&stream, &sent.stdout).unwrap();
+
+    let receive = || {
+        Command::new(env!("CARGO_BIN_EXE_tpt-fs"))
+            .args([path_arg(target.path()), "receive", "copy"])
+            .stdin(std::fs::File::open(&stream).unwrap())
+            .output()
+            .unwrap()
+    };
+    assert!(receive().status.success());
+    let second = receive();
+    let _ = std::fs::remove_file(&stream);
+    assert_eq!(second.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&second.stderr);
+    assert!(text.contains("cannot receive copy: file exists"), "{text}");
+}
+
+#[test]
 fn the_default_subvolume_cannot_be_deleted() {
     let image = TempImage::new("default");
     make_image(image.path());

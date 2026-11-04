@@ -89,7 +89,9 @@ fn run(args: &[String]) -> Result<(), String> {
 
 fn defrag(image: &Path) -> Result<(), String> {
     let mut vol = open(image)?;
-    let report = vol.defragment().map_err(err)?;
+    let report = vol
+        .defragment()
+        .map_err(|e| format!("cannot defragment {}: {e}", image.display()))?;
     println!(
         "defragmented {} of {} files: {} runs before, {} after",
         report.moved, report.files, report.runs_before, report.runs_after
@@ -125,7 +127,7 @@ fn send_stream(image: &Path, name: &str, tail: &[String]) -> Result<(), String> 
 
     let stdout = std::io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    send(dev, id, base, &mut out).map_err(err)?;
+    send(dev, id, base, &mut out).map_err(|e| format!("cannot send {name}: {e}"))?;
     out.flush()
         .map_err(|e| format!("cannot write the stream: {e}"))
 }
@@ -139,7 +141,8 @@ fn receive_stream(image: &Path, name: &str) -> Result<(), String> {
         .as_nanos() as u64;
     let stdin = std::io::stdin();
     let mut input = BufReader::new(stdin.lock());
-    receive(dev, name, &mut input, now).map_err(|(error, _)| err(error))?;
+    receive(dev, name, &mut input, now)
+        .map_err(|(error, _)| format!("cannot receive {name}: {error}"))?;
     println!("received subvolume {name}");
     Ok(())
 }
@@ -169,7 +172,9 @@ fn subvolume(image: &Path, sub: &str, tail: &[String]) -> Result<(), String> {
         }
         ("snapshot", [name]) => {
             let mut vol = open(image)?;
-            let id = vol.snapshot(name).map_err(err)?;
+            let id = vol
+                .snapshot(name)
+                .map_err(|e| format!("cannot snapshot as {name}: {e}"))?;
             vol.commit().map_err(err)?;
             println!("snapshot {name} is subvolume {id}");
             Ok(())
