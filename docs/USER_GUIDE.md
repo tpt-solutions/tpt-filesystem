@@ -155,6 +155,7 @@ block.
 - Metadata is not repaired. `fsck --repair` fixes only what has one right answer (SPEC B42).
 - Subvolume quotas are per subvolume. User and group quotas (`tpt-fs quota owner`) are per
   subvolume too. Fsck checks their counters.
-- File attribute flags (immutable, append-only, no-dump) work through the library, but there
-  is no `tpt-fs` command or FUSE flags ioctl for them yet.
+- File attribute flags (immutable, append-only, no-dump) work through the library and through
+  the FUSE flags ioctls (`lsattr` and `chattr` on a mount, not yet run on a Linux kernel). There
+  is no `tpt-fs` command for them yet.
 - Writes are serialized (`SharedVolume`), not parallel.

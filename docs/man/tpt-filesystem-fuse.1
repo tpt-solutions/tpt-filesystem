@@ -10,8 +10,11 @@ FUSE protocol (ABI 7.31) directly. Mounting needs Linux with \fI/dev/fuse\fR and
 .PP
 The mount has not yet been run on a Linux kernel. Run it on a scratch image first.
 .PP
-Not supported: \fI..\fR in directory listings (it names the directory itself), file attribute
-flags through ioctls, inline data for small files, and per-subvolume mounts.
+The attribute flags can be read and set with \fIlsattr\fR and \fIchattr\fR. Those ioctls are not yet
+verified on a Linux kernel.
+.PP
+Not supported: \fI..\fR in directory listings (it names the directory itself), inline data for
+small files, and per-subvolume mounts.
 .SH EXIT STATUS
 .TP
 .B 0
