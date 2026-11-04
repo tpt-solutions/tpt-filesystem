@@ -158,7 +158,7 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [~] Fault injection — done: power loss at every write point (`crash_recovery.rs`); I/O errors, with one failed write at every point and one failed read at every point during mount (`tests/io_faults.rs`). Torn writes: `tests/torn_writes.rs` tears every write point, and the image must mount, scrub clean and pass fsck. A device that dies at any write, and fails every later write, is covered too (`io_faults.rs`). **Not done:** failures under concurrent access, since the store has one writer
 - [ ] Long-running stability tests
 - [~] Documentation: user guide (`docs/USER_GUIDE.md`), admin guide (`docs/ADMIN_GUIDE.md`: checks, recovery after crashes and I/O errors, quotas, backup) and architecture (`docs/ARCHITECTURE.md`: layers, on-disk structure, commit model, failure behaviour) are done. Man pages for the five commands are in `docs/man/`. They have not been rendered or installed, since this machine has no `man` tool. **Not done:** installing them, and generating them from the usage text
-- [ ] Clear error messages and helpful CLI output
+- [~] Clear error messages and helpful CLI output — `tpt-fs` snapshot, send, receive and defrag name the subvolume or image in their errors (`tests/cli.rs`). **Not done:** the other commands, and the library's messages, which are still short (for example "file exists")
 - [ ] Bug bounty program
 - [ ] Community beta testing
 - [ ] Release process, versioning, changelog, crates.io publishing *(publishing)*
