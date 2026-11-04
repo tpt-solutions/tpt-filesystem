@@ -9,10 +9,12 @@ use crate::error::{Error, Result};
 /// Reflected CRC-32C (Castagnoli) polynomial.
 const CRC32C_POLY: u32 = 0x82F6_3B78;
 
-const CRC32C_TABLE: [u32; 256] = make_crc32c_table();
+/// Eight lookup tables for slicing-by-8: `CRC32C_TABLES[0]` is the byte table, and
+/// `CRC32C_TABLES[k]` is the table for a byte `k` positions further along the input.
+const CRC32C_TABLES: [[u32; 256]; 8] = make_crc32c_tables();
 
-const fn make_crc32c_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn make_crc32c_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut crc = i as u32;
@@ -25,17 +27,41 @@ const fn make_crc32c_table() -> [u32; 256] {
             };
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut k = 1;
+    while k < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = tables[k - 1][i];
+            tables[k][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    tables
 }
 
-/// Computes the CRC-32C of `data`.
+/// Computes the CRC-32C of `data`, eight bytes at a time.
 pub fn crc32c(data: &[u8]) -> u32 {
+    let t = &CRC32C_TABLES;
     let mut crc = !0u32;
-    for &byte in data {
-        crc = CRC32C_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
+    let (chunks, rest) = data.as_chunks::<8>();
+    for c in chunks {
+        let lo = crc ^ u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        crc = t[7][(lo & 0xFF) as usize]
+            ^ t[6][((lo >> 8) & 0xFF) as usize]
+            ^ t[5][((lo >> 16) & 0xFF) as usize]
+            ^ t[4][(lo >> 24) as usize]
+            ^ t[3][(hi & 0xFF) as usize]
+            ^ t[2][((hi >> 8) & 0xFF) as usize]
+            ^ t[1][((hi >> 16) & 0xFF) as usize]
+            ^ t[0][(hi >> 24) as usize];
+    }
+    for &byte in rest {
+        crc = t[0][((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
