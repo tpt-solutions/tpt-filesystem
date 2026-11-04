@@ -22,7 +22,7 @@ use crate::btree::{self, Key, NodeStore, Tree};
 use crate::cache::{self, BlockCache, CacheStats};
 use crate::checksum::ChecksumAlgorithm;
 use crate::error::{Error, Result};
-use crate::extent::Extent;
+use crate::extent::{self, Extent};
 use crate::intent_log::{self, IntentLog, LoggedTxn};
 use crate::layout::SUPERBLOCK_SIZE;
 use crate::refcount;
@@ -78,6 +78,7 @@ pub struct BlockStore<D: BlockDevice> {
     data_start: u64,
     read_only: bool,
     cache: BlockCache,
+    extent_cache: extent::LookupCache,
 }
 
 impl<D: BlockDevice> BlockStore<D> {
@@ -121,6 +122,7 @@ impl<D: BlockDevice> BlockStore<D> {
             data_start,
             read_only: false,
             cache: BlockCache::new(cache::DEFAULT_CAPACITY),
+            extent_cache: extent::LookupCache::default(),
         };
 
         // Replay transactions built on the superblock we read. Older ones are already
@@ -219,6 +221,11 @@ impl<D: BlockDevice> BlockStore<D> {
     /// An empty tree removes its entry. The change is in memory until [`BlockStore::sync`]
     /// or [`BlockStore::commit`].
     pub fn put_tree(&mut self, tree_id: u32, subvolume: u64, tree: &Tree) -> Result<()> {
+        // Every change to a subvolume's extent tree passes through here, so this is where
+        // its cached lookups stop being valid.
+        if tree_id == tree_id::EXTENT {
+            self.extent_cache.forget_subvolume(subvolume);
+        }
         let key = root_key(tree_id, subvolume);
         let mut root = self.root_tree;
         if tree.is_empty() {
@@ -284,6 +291,16 @@ impl<D: BlockDevice> BlockStore<D> {
         self.allocator.free(old, total_blocks - old)?;
         self.sb.total_blocks = total_blocks;
         Ok(())
+    }
+
+    /// The extent lookup cache. Used by [`extent::lookup`].
+    pub(crate) fn extent_cache(&mut self) -> &mut extent::LookupCache {
+        &mut self.extent_cache
+    }
+
+    /// Hits and misses of the extent lookup cache since the store was opened.
+    pub fn extent_cache_stats(&self) -> (u64, u64) {
+        self.extent_cache.stats()
     }
 
     /// Sets how many blocks the read cache holds. Zero turns caching off.

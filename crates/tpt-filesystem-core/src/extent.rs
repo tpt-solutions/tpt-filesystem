@@ -130,14 +130,73 @@ pub fn lookup<D: BlockDevice>(
     ino: u64,
     index: u64,
 ) -> Result<Option<Extent>> {
+    if let Some(found) = store.extent_cache().get(subvol, ino, index) {
+        return Ok(found);
+    }
     let tree = store.get_tree(tree_id::EXTENT, subvol)?;
-    Ok(
-        run_at(store, &tree, ino, index)?.map(|(start, run)| Extent {
-            physical: run.physical + (index - start),
-            length: 1,
-            flags: run.flags,
-        }),
-    )
+    let found = run_at(store, &tree, ino, index)?.map(|(start, run)| Extent {
+        physical: run.physical + (index - start),
+        length: 1,
+        flags: run.flags,
+    });
+    store.extent_cache().put((subvol, ino, index), found);
+    Ok(found)
+}
+
+/// Results of recent [`lookup`] calls, by subvolume, inode and logical block. A miss is
+/// cached too, as `None`.
+///
+/// The store forgets a subvolume's entries whenever that subvolume's extent tree changes, so
+/// a cached answer never outlives the tree it came from. The cache is also cleared in full
+/// when it reaches [`CACHE_CAPACITY`] entries.
+#[derive(Debug, Default)]
+pub struct LookupCache {
+    entries: alloc::collections::BTreeMap<(u64, u64, u64), Option<Extent>>,
+    hits: u64,
+    misses: u64,
+}
+
+/// Most entries the lookup cache holds before it is cleared.
+pub const CACHE_CAPACITY: usize = 4096;
+
+impl LookupCache {
+    /// The cached answer for `(subvol, ino, index)`, if there is one.
+    fn get(&mut self, subvol: u64, ino: u64, index: u64) -> Option<Option<Extent>> {
+        match self.entries.get(&(subvol, ino, index)) {
+            Some(found) => {
+                self.hits += 1;
+                Some(*found)
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
+        }
+    }
+
+    fn put(&mut self, key: (u64, u64, u64), found: Option<Extent>) {
+        if self.entries.len() >= CACHE_CAPACITY {
+            self.entries.clear();
+        }
+        self.entries.insert(key, found);
+    }
+
+    /// Drops every entry of subvolume `subvol`.
+    pub(crate) fn forget_subvolume(&mut self, subvol: u64) {
+        let doomed: Vec<(u64, u64, u64)> = self
+            .entries
+            .range((subvol, 0, 0)..=(subvol, u64::MAX, u64::MAX))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in doomed {
+            self.entries.remove(&key);
+        }
+    }
+
+    /// Hits and misses since the store was opened.
+    pub fn stats(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
 }
 
 /// Maps logical block `index` of inode `ino` to the single block `extent`, and returns the
