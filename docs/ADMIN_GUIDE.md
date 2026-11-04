@@ -143,6 +143,11 @@ Two methods work today.
 
 ## Limits to plan around
 
+- The FUSE mount is open to all local users. Their access follows the image's owners,
+  permission bits and ACLs. Anyone who can read the image file can read its data directly.
+- An unlinked file that is still open is kept on disk until it is closed. If the mount stops
+  while such a file is open, the file is left unreachable, and `fsck` reports it as an orphan.
+
 - One device only. There is no pooling, mirroring, or device replacement. A failed device
   means restoring from backup.
 - No shrink or reflinks.

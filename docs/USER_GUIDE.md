@@ -89,6 +89,13 @@ tpt-filesystem-fsck --repair disk.img
 sudo tpt-filesystem-fuse disk.img /mnt/tpt
 ```
 
+The mount is open to every local user (`allow_other`), so each user's access follows the
+image's owners, permission bits and ACLs, as the driver checks them. Anyone who can read the
+image file can read the data without the mount, so protect the file itself.
+
+An open file keeps its data after it is unlinked, until the last descriptor is closed, as
+POSIX requires.
+
 The mount needs root and `/dev/fuse`. The driver speaks the kernel FUSE protocol (ABI 7.31)
 directly. It is tested on Windows against an in-memory volume, and it has mounted on Linux
 6.18 (WSL2). `scripts/fuse-smoke.sh` runs the checks against a scratch image: run it on any
