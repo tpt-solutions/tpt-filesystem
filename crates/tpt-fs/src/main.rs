@@ -10,6 +10,8 @@
 //! tpt-fs IMAGE quota set [--blocks N] [--inodes N]
 //! tpt-fs IMAGE quota clear
 //! tpt-fs IMAGE quota owner show|set|clear user|group ID [--blocks N] [--inodes N]
+//! tpt-fs IMAGE quota enable
+//! tpt-fs IMAGE quota report
 //! tpt-fs IMAGE grow BYTES
 //! tpt-fs IMAGE send NAME [--base BASE] > stream
 //! tpt-fs IMAGE receive NAME < stream
@@ -47,6 +49,8 @@ const USAGE: &str = "usage:
   tpt-fs IMAGE quota set [--blocks N] [--inodes N]
   tpt-fs IMAGE quota clear
   tpt-fs IMAGE quota owner show|set|clear user|group ID [--blocks N] [--inodes N]
+  tpt-fs IMAGE quota enable
+  tpt-fs IMAGE quota report
   tpt-fs IMAGE grow BYTES
   tpt-fs IMAGE send NAME [--base BASE] > stream
   tpt-fs IMAGE receive NAME < stream
@@ -246,8 +250,47 @@ fn quota(image: &Path, sub: &str, tail: &[String]) -> Result<(), String> {
             Ok(())
         }
         "owner" => owner_quota(image, tail),
+        "enable" => {
+            let mut vol = open(image)?;
+            if vol.quota().map_err(err)?.is_some() {
+                println!("quota already on");
+                return Ok(());
+            }
+            vol.set_quota(None, None).map_err(err)?;
+            vol.commit().map_err(err)?;
+            println!("quota enabled with no limits");
+            Ok(())
+        }
+        "report" => {
+            let mut vol = open(image)?;
+            let rows = vol.quota_report().map_err(err)?;
+            if rows.is_empty() {
+                println!("no quotas");
+            }
+            for row in rows {
+                println!("subvolume {} {}:", row.subvolume, row.name);
+                if let Some(q) = row.quota {
+                    println!("  subvolume: {}", quota_text(q));
+                }
+                for (owner, q) in row.owners {
+                    println!("  {owner}: {}", quota_text(q));
+                }
+            }
+            Ok(())
+        }
         _ => Err(USAGE.into()),
     }
+}
+
+/// One quota as text: usage and limits.
+fn quota_text(q: Quota) -> String {
+    format!(
+        "blocks {} of {}, inodes {} of {}",
+        q.used_blocks,
+        limit_text(q.limit_blocks),
+        q.used_inodes,
+        limit_text(q.limit_inodes)
+    )
 }
 
 /// `quota owner show|set|clear user|group ID`, for the default subvolume.
