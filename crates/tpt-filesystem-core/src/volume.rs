@@ -19,7 +19,7 @@ use crate::inode::{
     S_IFDIR, S_IFLNK, S_IFMT,
 };
 use crate::permissions::{self, Credentials};
-use crate::quota::{self, Quota};
+use crate::quota::{self, Owner, Quota};
 use crate::store::{BlockStore, tree_id};
 use crate::subvolume::{self, SubvolumeInfo};
 use crate::xattr;
@@ -117,6 +117,22 @@ impl<D: BlockDevice> Volume<D> {
         }
         let mut node = self.existing(ino)?;
         Self::ensure_mutable(&node)?;
+        // The inode's blocks and the one inode move from the old owners to the new ones.
+        let before = Self::owners_of(node.uid, node.gid);
+        let after = Self::owners_of(uid, gid);
+        let lost: Vec<Owner> = before
+            .iter()
+            .copied()
+            .filter(|o| !after.contains(o))
+            .collect();
+        let gained: Vec<Owner> = after
+            .iter()
+            .copied()
+            .filter(|o| !before.contains(o))
+            .collect();
+        self.owner_check(&gained, node.blocks, 1)?;
+        self.owner_adjust(&lost, -(node.blocks as i64), -1)?;
+        self.owner_adjust(&gained, node.blocks as i64, 1)?;
         node.uid = uid;
         node.gid = gid;
         node.ctime = now;
@@ -372,8 +388,15 @@ impl<D: BlockDevice> Volume<D> {
         block[in_block..in_block + n].copy_from_slice(bytes);
 
         // Only a new block uses quota. Overwriting a mapped block does not.
+        let owner = match current {
+            None => Some(self.owner_of(ino)?),
+            Some(_) => None,
+        };
         if current.is_none() {
             self.quota_check(1, 0)?;
+        }
+        if let Some((uid, gid)) = owner {
+            self.owner_check(&Self::owners_of(uid, gid), 1, 0)?;
         }
         // Prefer the block after the previous file block, so a run of writes stays one extent.
         let hint = match index.checked_sub(1) {
@@ -402,6 +425,9 @@ impl<D: BlockDevice> Volume<D> {
             }
             None => {
                 self.quota_adjust(1, 0)?;
+                if let Some((uid, gid)) = owner {
+                    self.owner_adjust(&Self::owners_of(uid, gid), 1, 0)?;
+                }
                 Ok(1)
             }
         }
@@ -582,6 +608,11 @@ impl<D: BlockDevice> Volume<D> {
             }
             node.blocks -= freed.len() as u64;
             self.quota_adjust(-(freed.len() as i64), 0)?;
+            self.owner_adjust(
+                &Self::owners_of(node.uid, node.gid),
+                -(freed.len() as i64),
+                0,
+            )?;
 
             let in_block = (size % bs) as usize;
             if in_block != 0 {
@@ -1243,6 +1274,7 @@ impl<D: BlockDevice> Volume<D> {
             }
         }
         quota::remove(&mut self.store, id)?;
+        quota::remove_subvolume_owners(&mut self.store, id)?;
         for tree in [
             tree_id::EXTENT,
             tree_id::INODE,
@@ -1283,6 +1315,45 @@ impl<D: BlockDevice> Volume<D> {
     /// The quota of the mounted subvolume, if it has one.
     pub fn quota(&mut self) -> Result<Option<Quota>> {
         quota::get(&mut self.store, self.subvolume)
+    }
+
+    /// Sets the owner quota of `owner` on the mounted subvolume: at most `limit_blocks` data
+    /// blocks and `limit_inodes` inodes among the files it owns. Usage is counted from the
+    /// files that exist now. Only root may set quotas. The caller checkpoints.
+    pub fn set_owner_quota(
+        &mut self,
+        owner: Owner,
+        limit_blocks: Option<u64>,
+        limit_inodes: Option<u64>,
+    ) -> Result<()> {
+        if self.cred.uid != 0 {
+            return Err(Error::PermissionDenied);
+        }
+        let (used_blocks, used_inodes) = self.owner_usage(owner)?;
+        quota::put_owner(
+            &mut self.store,
+            self.subvolume,
+            owner,
+            &Quota {
+                limit_blocks: limit_blocks.unwrap_or(quota::UNLIMITED),
+                limit_inodes: limit_inodes.unwrap_or(quota::UNLIMITED),
+                used_blocks,
+                used_inodes,
+            },
+        )
+    }
+
+    /// The owner quota of `owner` on the mounted subvolume, if it has one.
+    pub fn owner_quota(&mut self, owner: Owner) -> Result<Option<Quota>> {
+        quota::get_owner(&mut self.store, self.subvolume, owner)
+    }
+
+    /// Removes the owner quota of `owner` on the mounted subvolume. Only root may do this.
+    pub fn clear_owner_quota(&mut self, owner: Owner) -> Result<()> {
+        if self.cred.uid != 0 {
+            return Err(Error::PermissionDenied);
+        }
+        quota::remove_owner(&mut self.store, self.subvolume, owner)
     }
 
     /// Removes the quota of the mounted subvolume. Only root may do this.
@@ -1409,20 +1480,90 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Frees everything an inode owns (data blocks, extended attributes) and removes it.
     fn release_inode(&mut self, ino: u64) -> Result<()> {
-        let blocks =
-            inode::get(&mut self.store, self.subvolume, ino)?.map_or(0, |node| node.blocks);
+        let node = inode::get(&mut self.store, self.subvolume, ino)?;
+        let blocks = node.as_ref().map_or(0, |node| node.blocks);
         extent::free_file(&mut self.store, self.subvolume, ino)?;
         xattr::remove_all(&mut self.store, self.subvolume, ino)?;
         inode::delete(&mut self.store, self.subvolume, ino)?;
-        self.quota_adjust(-(blocks as i64), -1)
+        self.quota_adjust(-(blocks as i64), -1)?;
+        match node {
+            Some(node) => {
+                self.owner_adjust(&Self::owners_of(node.uid, node.gid), -(blocks as i64), -1)
+            }
+            None => Ok(()),
+        }
     }
 
-    /// Allocates an inode number, counting it against the quota first.
+    /// Allocates an inode number, counting it against the quota first. The new inode belongs
+    /// to the caller, so its owner quotas are charged for it.
     fn allocate_inode(&mut self) -> Result<u64> {
         self.quota_check(0, 1)?;
+        let owners = Self::owners_of(self.cred.uid, self.cred.gid);
+        self.owner_check(&owners, 0, 1)?;
         let ino = inode::allocate(&mut self.store, self.subvolume)?;
         self.quota_adjust(0, 1)?;
+        self.owner_adjust(&owners, 0, 1)?;
         Ok(ino)
+    }
+
+    /// The owner quotas that apply to a file owned by `uid` and `gid`.
+    fn owners_of(uid: u32, gid: u32) -> [Owner; 2] {
+        [Owner::User(uid), Owner::Group(gid)]
+    }
+
+    /// The owner of inode `ino`, as (uid, gid).
+    fn owner_of(&mut self, ino: u64) -> Result<(u32, u32)> {
+        let node = inode::get(&mut self.store, self.subvolume, ino)?.ok_or(Error::NotFound)?;
+        Ok((node.uid, node.gid))
+    }
+
+    /// Fails with [`Error::QuotaExceeded`] if any of `owners` has an owner quota without room
+    /// for `blocks` more blocks and `inodes` more inodes. Records nothing.
+    fn owner_check(&mut self, owners: &[Owner], blocks: u64, inodes: u64) -> Result<()> {
+        for &owner in owners {
+            if let Some(quota) = quota::get_owner(&mut self.store, self.subvolume, owner)? {
+                let blocks_fit = quota.limit_blocks.saturating_sub(quota.used_blocks) >= blocks;
+                let inodes_fit = quota.limit_inodes.saturating_sub(quota.used_inodes) >= inodes;
+                if !blocks_fit || !inodes_fit {
+                    return Err(Error::QuotaExceeded);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records that each of `owners` gained (positive) or lost (negative) blocks and inodes.
+    /// Owners without a quota are skipped.
+    fn owner_adjust(&mut self, owners: &[Owner], blocks: i64, inodes: i64) -> Result<()> {
+        for &owner in owners {
+            if let Some(mut quota) = quota::get_owner(&mut self.store, self.subvolume, owner)? {
+                quota.used_blocks = quota.used_blocks.saturating_add_signed(blocks);
+                quota.used_inodes = quota.used_inodes.saturating_add_signed(inodes);
+                quota::put_owner(&mut self.store, self.subvolume, owner, &quota)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts the blocks and inodes that `owner` holds in the mounted subvolume.
+    fn owner_usage(&mut self, owner: Owner) -> Result<(u64, u64)> {
+        let tree = self.store.get_tree(tree_id::INODE, self.subvolume)?;
+        let mut blocks = 0;
+        let mut inodes = 0;
+        // Key 0 is the inode counter, not an inode, so the walk starts at 1.
+        for (key, _) in btree::range(&mut self.store, &tree, 1, Key::MAX)? {
+            let node = inode::get(&mut self.store, self.subvolume, key as u64)?
+                .ok_or(Error::CorruptNode)?;
+            let held = match owner {
+                Owner::User(uid) => node.uid == uid,
+                Owner::Group(gid) => node.gid == gid,
+            };
+            if held {
+                blocks += node.blocks;
+                inodes += 1;
+            }
+        }
+        Ok((blocks, inodes))
     }
 
     /// Fails with [`Error::QuotaExceeded`] if the mounted subvolume has no room for `blocks`

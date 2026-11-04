@@ -7,7 +7,11 @@
 //! quota on counts the subvolume's current usage by a walk.
 //!
 //! Only data blocks and inodes count. Tree nodes do not, so a quota is a limit on what the
-//! user stores, not on the metadata overhead. User and group quotas are not built.
+//! user stores, not on the metadata overhead.
+//!
+//! Owner quotas ([`Owner`]) limit the files of one user or group within one subvolume. A
+//! file counts against its owner in its inode. They are kept in the same tree, under keys
+//! that subvolume quotas do not use. Fsck does not yet check owner-quota counters.
 
 use crate::block::BlockDevice;
 use crate::btree::{self, Key};
@@ -58,24 +62,109 @@ impl Quota {
 
 /// Returns the quota of subvolume `subvol`, if it has one.
 pub fn get<D: BlockDevice>(store: &mut BlockStore<D>, subvol: u64) -> Result<Option<Quota>> {
+    get_at(store, Key::from(subvol))
+}
+
+/// Records `quota` for subvolume `subvol`.
+pub fn put<D: BlockDevice>(store: &mut BlockStore<D>, subvol: u64, quota: &Quota) -> Result<()> {
+    put_at(store, Key::from(subvol), quota)
+}
+
+/// Removes the quota of subvolume `subvol`, if any.
+pub fn remove<D: BlockDevice>(store: &mut BlockStore<D>, subvol: u64) -> Result<()> {
+    remove_at(store, Key::from(subvol))
+}
+
+/// Who an owner quota applies to. Files count against the owner recorded in their inode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    /// Every file owned by this user ID.
+    User(u32),
+    /// Every file owned by this group ID.
+    Group(u32),
+}
+
+/// Key of the owner quota of `owner` in subvolume `subvol`. Layout: the owner kind in bits
+/// 96 and up, the subvolume in bits 32 to 95, and the owner ID in the low 32 bits. Subvolume
+/// quotas use keys below 2^64, so the two never collide.
+fn owner_key(subvol: u64, owner: Owner) -> Key {
+    let (kind, id): (u8, u32) = match owner {
+        Owner::User(id) => (1, id),
+        Owner::Group(id) => (2, id),
+    };
+    (Key::from(kind) << 96) | (Key::from(subvol) << 32) | Key::from(id)
+}
+
+/// Returns the owner quota of `owner` in subvolume `subvol`, if it has one.
+pub fn get_owner<D: BlockDevice>(
+    store: &mut BlockStore<D>,
+    subvol: u64,
+    owner: Owner,
+) -> Result<Option<Quota>> {
+    get_at(store, owner_key(subvol, owner))
+}
+
+/// Records `quota` as the owner quota of `owner` in subvolume `subvol`.
+pub fn put_owner<D: BlockDevice>(
+    store: &mut BlockStore<D>,
+    subvol: u64,
+    owner: Owner,
+    quota: &Quota,
+) -> Result<()> {
+    put_at(store, owner_key(subvol, owner), quota)
+}
+
+/// Removes the owner quota of `owner` in subvolume `subvol`, if any.
+pub fn remove_owner<D: BlockDevice>(
+    store: &mut BlockStore<D>,
+    subvol: u64,
+    owner: Owner,
+) -> Result<()> {
+    remove_at(store, owner_key(subvol, owner))
+}
+
+/// Removes every owner quota of subvolume `subvol`. Called when the subvolume is deleted, so
+/// that a later subvolume that reuses its id starts with no owner quotas.
+pub fn remove_subvolume_owners<D: BlockDevice>(
+    store: &mut BlockStore<D>,
+    subvol: u64,
+) -> Result<()> {
+    let mut tree = store.get_tree(tree_id::QUOTA, 0)?;
+    let mut changed = false;
+    for kind in [1u8, 2] {
+        let from = (Key::from(kind) << 96) | (Key::from(subvol) << 32);
+        let to = from | Key::from(u32::MAX);
+        let keys: Vec<Key> = btree::range(store, &tree, from, to)?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        for key in keys {
+            changed |= btree::delete(store, &mut tree, key)?;
+        }
+    }
+    if changed {
+        store.put_tree(tree_id::QUOTA, 0, &tree)?;
+    }
+    Ok(())
+}
+
+fn get_at<D: BlockDevice>(store: &mut BlockStore<D>, key: Key) -> Result<Option<Quota>> {
     let tree = store.get_tree(tree_id::QUOTA, 0)?;
-    match btree::get(store, &tree, Key::from(subvol))? {
+    match btree::get(store, &tree, key)? {
         None => Ok(None),
         Some(bytes) => Quota::decode(&bytes).map(Some),
     }
 }
 
-/// Records `quota` for subvolume `subvol`.
-pub fn put<D: BlockDevice>(store: &mut BlockStore<D>, subvol: u64, quota: &Quota) -> Result<()> {
+fn put_at<D: BlockDevice>(store: &mut BlockStore<D>, key: Key, quota: &Quota) -> Result<()> {
     let mut tree = store.get_tree(tree_id::QUOTA, 0)?;
-    btree::insert(store, &mut tree, Key::from(subvol), &quota.encode())?;
+    btree::insert(store, &mut tree, key, &quota.encode())?;
     store.put_tree(tree_id::QUOTA, 0, &tree)
 }
 
-/// Removes the quota of subvolume `subvol`, if any.
-pub fn remove<D: BlockDevice>(store: &mut BlockStore<D>, subvol: u64) -> Result<()> {
+fn remove_at<D: BlockDevice>(store: &mut BlockStore<D>, key: Key) -> Result<()> {
     let mut tree = store.get_tree(tree_id::QUOTA, 0)?;
-    if btree::delete(store, &mut tree, Key::from(subvol))? {
+    if btree::delete(store, &mut tree, key)? {
         store.put_tree(tree_id::QUOTA, 0, &tree)?;
     }
     Ok(())
