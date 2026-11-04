@@ -1,0 +1,71 @@
+.TH TPT-FS 1 "2026" "tpt-filesystem" "User Commands"
+.SH NAME
+tpt-fs \- manage subvolumes, snapshots, quotas, streams, and growth of a tpt-filesystem image
+.SH SYNOPSIS
+.nf
+.B tpt-fs
+\fIIMAGE\fR \fBsubvolume list\fR [\fB\-\-json\fR]
+\fIIMAGE\fR \fBsubvolume snapshot\fR \fINAME\fR
+\fIIMAGE\fR \fBsubvolume delete\fR \fIID\fR
+\fIIMAGE\fR \fBsubvolume usage\fR \fIID\fR [\fB\-\-json\fR]
+\fIIMAGE\fR \fBquota show\fR [\fB\-\-json\fR]
+\fIIMAGE\fR \fBquota set\fR [\fB\-\-blocks\fR \fIN\fR] [\fB\-\-inodes\fR \fIN\fR]
+\fIIMAGE\fR \fBquota clear\fR
+\fIIMAGE\fR \fBquota enable\fR
+\fIIMAGE\fR \fBquota report\fR
+\fIIMAGE\fR \fBquota owner show\fR|\fBset\fR|\fBclear\fR \fBuser\fR|\fBgroup\fR \fIID\fR [\fB\-\-blocks\fR \fIN\fR] [\fB\-\-inodes\fR \fIN\fR]
+\fIIMAGE\fR \fBgrow\fR \fIBYTES\fR
+\fIIMAGE\fR \fBsend\fR \fINAME\fR [\fB\-\-base\fR \fIBASE\fR] > stream
+\fIIMAGE\fR \fBreceive\fR \fINAME\fR < stream
+\fIIMAGE\fR \fBdefrag\fR
+.fi
+.SH DESCRIPTION
+Management commands for an image. Run them on an unmounted image. A command that changes the
+image checkpoints its changes before it exits.
+.PP
+Subvolume, snapshot and subvolume quota commands act on the default subvolume, where the image
+mounts. Owner quotas act on the default subvolume too.
+.SS Subvolumes
+\fBsnapshot\fR makes a read-only copy of the default subvolume. A snapshot is a full copy, not a
+shared one, so it takes as much space as its source. \fBdelete\fR removes a subvolume and its
+blocks, at the next checkpoint. \fBusage\fR counts the blocks a subvolume holds.
+.SS Quotas
+A subvolume quota limits the data blocks and inodes of a subvolume. An owner quota limits the
+blocks and inodes of the files one user or group owns, within a subvolume. Limits are
+optional: a missing one is unlimited. Only root may set quotas. \fBenable\fR turns counting on
+with no limits. \fBreport\fR lists every subvolume quota and owner quota.
+.SS Growth
+\fBgrow\fR extends the image file to \fIBYTES\fR, which takes K, M or G suffixes, and then the
+filesystem. Shrinking is not supported.
+.SS Streams
+\fBsend\fR writes a subvolume to standard output as a stream. With \fB\-\-base\fR, it writes only the
+changes since that snapshot. \fBreceive\fR reads a stream from standard input into a new writable
+subvolume. A failed receive removes its partial subvolume. An incremental stream needs the base
+on the receiving image, with the same contents.
+.SS Defragmentation
+\fBdefrag\fR moves each file split into several runs into one consecutive run of free blocks,
+when a free run that long exists. Contents do not change.
+.SH OPTIONS
+.TP
+.B \-\-json
+Print machine-readable output. Supported by \fBsubvolume list\fR, \fBsubvolume usage\fR and
+\fBquota show\fR.
+.SH EXIT STATUS
+.TP
+.B 0
+The command succeeded.
+.TP
+.B 1
+The command failed. The reason goes to standard error.
+.SH EXAMPLES
+.nf
+tpt\-fs disk.img subvolume snapshot nightly
+tpt\-fs disk.img send nightly > nightly.tpt
+tpt\-fs other.img receive nightly < nightly.tpt
+tpt\-fs disk.img quota owner set user 1000 \-\-blocks 10000
+tpt\-fs disk.img quota report
+.fi
+.SH SEE ALSO
+.BR tpt-filesystem-mkfs (1),
+.BR tpt-filesystem-fsck (1),
+.BR tpt-filesystem-scrub (1)

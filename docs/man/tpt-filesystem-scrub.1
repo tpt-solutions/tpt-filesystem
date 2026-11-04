@@ -1,0 +1,25 @@
+.TH TPT-FILESYSTEM-SCRUB 1 "2026" "tpt-filesystem" "User Commands"
+.SH NAME
+tpt-filesystem-scrub \- verify every metadata node and data checksum in an image
+.SH SYNOPSIS
+.B tpt-filesystem-scrub
+\fIIMAGE\fR
+.SH DESCRIPTION
+Reads every tree node and every mapped data block of \fIIMAGE\fR and verifies its checksum.
+Each damaged block is printed. The scan continues past damage, so every failure is listed.
+.PP
+Opening the image replays a pending intent log, which writes to the image. Run the command
+on an unmounted image.
+.SH EXIT STATUS
+.TP
+.B 0
+Every block verifies.
+.TP
+.B 2
+At least one block fails verification. Each one is listed.
+.TP
+.B 1
+The image cannot be opened.
+.SH SEE ALSO
+.BR tpt-filesystem-fsck (1),
+.BR tpt-fs (1)

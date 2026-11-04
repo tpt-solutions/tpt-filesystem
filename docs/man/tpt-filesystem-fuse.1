@@ -1,0 +1,24 @@
+.TH TPT-FILESYSTEM-FUSE 1 "2026" "tpt-filesystem" "User Commands"
+.SH NAME
+tpt-filesystem-fuse \- mount a tpt-filesystem image through FUSE
+.SH SYNOPSIS
+.B tpt-filesystem-fuse
+\fIIMAGE\fR \fIMOUNTPOINT\fR
+.SH DESCRIPTION
+Mounts the default subvolume of \fIIMAGE\fR at \fIMOUNTPOINT\fR. The driver speaks the kernel
+FUSE protocol (ABI 7.31) directly. Mounting needs Linux with \fI/dev/fuse\fR and root.
+.PP
+The mount has not yet been run on a Linux kernel. Run it on a scratch image first.
+.PP
+Not supported: \fI..\fR in directory listings (it names the directory itself), file attribute
+flags through ioctls, inline data for small files, and per-subvolume mounts.
+.SH EXIT STATUS
+.TP
+.B 0
+The filesystem was unmounted cleanly.
+.TP
+.B 1
+The image cannot be mounted, the arguments are wrong, or the platform is not Linux.
+.SH SEE ALSO
+.BR tpt-fs (1),
+.BR tpt-filesystem-fsck (1)

@@ -1,0 +1,49 @@
+.TH TPT-FILESYSTEM-MKFS 1 "2026" "tpt-filesystem" "User Commands"
+.SH NAME
+tpt-filesystem-mkfs \- format an image file as a tpt-filesystem
+.SH SYNOPSIS
+.B tpt-filesystem-mkfs
+[\fB\-\-size\fR \fISIZE\fR]
+[\fB\-\-block\-size\fR \fIBYTES\fR]
+[\fB\-\-log\-size\fR \fISIZE\fR]
+[\fB\-\-checksum\fR \fIcrc32c|sha256\fR]
+[\fB\-\-force\fR]
+\fIIMAGE\fR
+.SH DESCRIPTION
+Creates \fIIMAGE\fR as a new tpt-filesystem, with an empty intent log and a root directory.
+An existing image is overwritten only with \fB\-\-force\fR.
+.PP
+Sizes accept a \fBK\fR, \fBM\fR or \fBG\fR suffix (powers of 1024).
+.SH OPTIONS
+.TP
+.BI \-\-size " SIZE"
+Size of the image file. Default: 256M. The image must be larger than the intent log plus
+room for data.
+.TP
+.BI \-\-block\-size " BYTES"
+Allocation unit, from 512 to 65536 bytes. Default: 4096. Small files use a whole block each.
+.TP
+.BI \-\-log\-size " SIZE"
+Size of the intent log. Default: 128M.
+.TP
+.BI \-\-checksum " ALGORITHM"
+\fBcrc32c\fR (default) or \fBsha256\fR.
+.TP
+.B \-\-force
+Overwrite an existing image.
+.SH EXIT STATUS
+.TP
+.B 0
+The image was created.
+.TP
+.B 1
+The image was not created. The reason goes to standard error, for example
+\fItoo small for a filesystem\fR, or an existing image without \fB\-\-force\fR.
+.SH EXAMPLES
+.nf
+tpt-filesystem-mkfs \-\-size 1G \-\-block\-size 4096 disk.img
+.fi
+.SH SEE ALSO
+.BR tpt-fs (1),
+.BR tpt-filesystem-fsck (1),
+.BR tpt-filesystem-scrub (1)

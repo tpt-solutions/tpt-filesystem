@@ -1,0 +1,47 @@
+.TH TPT-FILESYSTEM-FSCK 1 "2026" "tpt-filesystem" "User Commands"
+.SH NAME
+tpt-filesystem-fsck \- check, and optionally repair, the consistency of an image
+.SH SYNOPSIS
+.B tpt-filesystem-fsck
+[\fB\-\-repair\fR]
+[\fB\-\-log\fR \fIFILE\fR]
+\fIIMAGE\fR
+.SH DESCRIPTION
+Checks every subvolume's directories, inodes, link and block counts, extents, checksums,
+owner and subvolume quota counters, and the device's block accounting.
+.PP
+Without \fB\-\-repair\fR the command changes nothing, except that opening the image replays a
+pending intent log.
+.PP
+With \fB\-\-repair\fR it fixes what can be fixed without guessing: dangling entries are removed,
+orphans are linked into \fIlost+found\fR as \fIinode\-N\fR, link and block counts are corrected,
+quota counters are reset to what the files hold, and stale checksums are removed. It cannot
+fix corrupt inodes or extents, missing checksums, or damaged data. Those are reported. Damaged
+data is repaired from a snapshot by the library call \fIVolume::repair_from_snapshots\fR.
+.PP
+With \fB\-\-log\fR \fIFILE\fR, which needs \fB\-\-repair\fR, each repair is appended to \fIFILE\fR:
+one line per fixed problem, then a line for the pass. Each line starts with the time in
+nanoseconds since the Unix epoch and the image path, for example:
+.nf
+1793778188282806300 disk.img pass: 2 repaired, 0 remaining
+.fi
+.SH OPTIONS
+.TP
+.B \-\-repair
+Fix what can be fixed, checkpoint, and check again.
+.TP
+.BI \-\-log " FILE"
+Append a record of each repair to \fIFILE\fR.
+.SH EXIT STATUS
+.TP
+.B 0
+The image is consistent, after any repair.
+.TP
+.B 2
+Problems remain.
+.TP
+.B 1
+The image cannot be opened or repaired, or the arguments are wrong.
+.SH SEE ALSO
+.BR tpt-filesystem-scrub (1),
+.BR tpt-fs (1)
