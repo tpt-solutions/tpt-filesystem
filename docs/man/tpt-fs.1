@@ -19,6 +19,8 @@ tpt-fs \- manage subvolumes, snapshots, quotas, streams, and growth of a tpt-fil
 \fIIMAGE\fR \fBreceive\fR \fINAME\fR < stream
 \fIIMAGE\fR \fBdefrag\fR
 \fIIMAGE\fR \fBrepair-data\fR
+\fIIMAGE\fR \fBattr show\fR \fIINODE\fR
+\fIIMAGE\fR \fBattr set\fR \fIINODE\fR \fIFLAG\fR...
 .fi
 .SH DESCRIPTION
 Management commands for an image. Run them on an unmounted image. A command that changes the
@@ -46,6 +48,11 @@ on the receiving image, with the same contents.
 .SS Defragmentation
 \fBdefrag\fR moves each file split into several runs into one consecutive run of free blocks,
 when a free run that long exists. Contents do not change.
+.SS Attribute flags
+\fBattr show\fR prints the flags of the inode \fIINODE\fR. \fBattr set\fR replaces them with the
+flags named: \fBimmutable\fR, \fBappend-only\fR, \fBnodump\fR, or \fBnone\fR to clear them all. An
+immutable file refuses every change, and an append-only file takes data only at its end. Setting
+the protected flags needs root.
 .SS Data repair
 \fBrepair-data\fR rewrites each damaged data block from the first snapshot copy that verifies.
 It exits with status 1 and names each block that no snapshot can repair. Metadata is not
