@@ -90,6 +90,47 @@ fn snapshots_are_listed_and_deleted() {
 }
 
 #[test]
+fn quota_report_and_owner_show_print_json() {
+    let image = TempImage::new("json-quota");
+    make_image(image.path());
+    let set = tpt_fs(&[
+        path_arg(image.path()),
+        "quota",
+        "owner",
+        "set",
+        "user",
+        "1000",
+        "--blocks",
+        "5",
+    ]);
+    assert!(set.status.success(), "{}", stdout(&set));
+
+    let report = stdout(&tpt_fs(&[
+        path_arg(image.path()),
+        "quota",
+        "report",
+        "--json",
+    ]));
+    assert!(report.starts_with('['), "{report}");
+    assert!(report.contains("\"name\":\"default\""), "{report}");
+    assert!(
+        report.contains("\"kind\":\"user\",\"id\":1000,\"quota\":{\"limit_blocks\":5"),
+        "{report}"
+    );
+
+    let owner = stdout(&tpt_fs(&[
+        path_arg(image.path()),
+        "quota",
+        "owner",
+        "show",
+        "user",
+        "1000",
+        "--json",
+    ]));
+    assert!(owner.contains("\"limit_blocks\":5"), "{owner}");
+}
+
+#[test]
 fn repair_data_passes_a_healthy_image_and_reports_damage_without_a_copy() {
     let image = TempImage::new("repair-data");
     make_image(image.path());

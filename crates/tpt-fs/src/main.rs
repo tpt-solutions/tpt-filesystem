@@ -11,7 +11,7 @@
 //! tpt-fs IMAGE quota clear
 //! tpt-fs IMAGE quota owner show|set|clear user|group ID [--blocks N] [--inodes N]
 //! tpt-fs IMAGE quota enable
-//! tpt-fs IMAGE quota report
+//! tpt-fs IMAGE quota report [--json]
 //! tpt-fs IMAGE grow BYTES
 //! tpt-fs IMAGE send NAME [--base BASE] > stream
 //! tpt-fs IMAGE receive NAME < stream
@@ -42,7 +42,7 @@ use tpt_filesystem_core::block::FileDevice;
 use tpt_filesystem_core::quota::{Owner, Quota, UNLIMITED};
 use tpt_filesystem_core::send::{receive, send};
 use tpt_filesystem_core::subvolume::SubvolumeInfo;
-use tpt_filesystem_core::volume::{SubvolumeUsage, Volume};
+use tpt_filesystem_core::volume::{SubvolumeQuotas, SubvolumeUsage, Volume};
 
 const USAGE: &str = "usage:
   tpt-fs IMAGE subvolume list [--json]
@@ -54,7 +54,7 @@ const USAGE: &str = "usage:
   tpt-fs IMAGE quota clear
   tpt-fs IMAGE quota owner show|set|clear user|group ID [--blocks N] [--inodes N]
   tpt-fs IMAGE quota enable
-  tpt-fs IMAGE quota report
+  tpt-fs IMAGE quota report [--json]
   tpt-fs IMAGE grow BYTES
   tpt-fs IMAGE send NAME [--base BASE] > stream
   tpt-fs IMAGE receive NAME < stream
@@ -301,6 +301,10 @@ fn quota(image: &Path, sub: &str, tail: &[String]) -> Result<(), String> {
         "report" => {
             let mut vol = open(image)?;
             let rows = vol.quota_report().map_err(err)?;
+            if tail.iter().any(|a| a == "--json") {
+                println!("{}", report_json(&rows));
+                return Ok(());
+            }
             if rows.is_empty() {
                 println!("no quotas");
             }
@@ -344,7 +348,12 @@ fn owner_quota(image: &Path, tail: &[String]) -> Result<(), String> {
     match action.as_str() {
         "show" => {
             let mut vol = open(image)?;
-            match vol.owner_quota(owner).map_err(err)? {
+            let quota = vol.owner_quota(owner).map_err(err)?;
+            if flags.iter().any(|a| a == "--json") {
+                println!("{}", quota_json(quota));
+                return Ok(());
+            }
+            match quota {
                 None => println!("no quota"),
                 Some(q) => println!(
                     "blocks {} of {}, inodes {} of {}",
@@ -478,6 +487,37 @@ fn usage_json(id: u64, usage: SubvolumeUsage) -> String {
         "{{\"id\":{id},\"metadata_blocks\":{},\"data_blocks\":{}}}",
         usage.metadata_blocks, usage.data_blocks
     )
+}
+
+/// The quota report as JSON: an array with one object per subvolume that has quotas.
+fn report_json(rows: &[SubvolumeQuotas]) -> String {
+    let items: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let owners: Vec<String> = row
+                .owners
+                .iter()
+                .map(|(owner, q)| {
+                    let (kind, id) = match owner {
+                        Owner::User(id) => ("user", id),
+                        Owner::Group(id) => ("group", id),
+                    };
+                    format!(
+                        "{{\"kind\":\"{kind}\",\"id\":{id},\"quota\":{}}}",
+                        quota_json(Some(*q))
+                    )
+                })
+                .collect();
+            format!(
+                "{{\"subvolume\":{},\"name\":{},\"quota\":{},\"owners\":[{}]}}",
+                row.subvolume,
+                json_string(&row.name),
+                quota_json(row.quota),
+                owners.join(",")
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
 }
 
 fn quota_json(quota: Option<Quota>) -> String {
