@@ -48,8 +48,11 @@ pub fn mount_and_serve<D: BlockDevice>(
         .write(true)
         .open("/dev/fuse")?;
     let owner = fs::metadata(mountpoint)?;
+    // allow_other lets every user reach the mount, so the driver's own permission checks decide
+    // access. Without it the kernel refuses everyone but the user who mounted, before the driver
+    // sees the request. Only root may pass allow_other, so this needs root, as mounting does.
     let options = format!(
-        "fd={},rootmode={},user_id={},group_id={}",
+        "fd={},rootmode={},user_id={},group_id={},allow_other",
         connection.as_raw_fd(),
         ROOT_MODE,
         owner.uid(),

@@ -218,6 +218,8 @@ impl<D: BlockDevice> Server<D> {
                 if node.is_dir() {
                     return Err(errno::EISDIR);
                 }
+                // Held until RELEASE, so an unlink while the file is open keeps its data.
+                core(self.vol.hold(ino))?;
                 Ok(p::open_bytes(0).to_vec())
             }
             op::READ => {
@@ -237,7 +239,12 @@ impl<D: BlockDevice> Server<D> {
                 self.block_size as u32,
             )
             .to_vec()),
-            op::FSYNC | op::RELEASE => {
+            op::RELEASE => {
+                core(self.vol.unhold(ino))?;
+                core(self.vol.sync())?;
+                Ok(Vec::new())
+            }
+            op::FSYNC => {
                 core(self.vol.sync())?;
                 Ok(Vec::new())
             }
@@ -301,6 +308,7 @@ impl<D: BlockDevice> Server<D> {
                     mode & !umask & 0o7777,
                     now,
                 ))?;
+                core(self.vol.hold(new))?;
                 let mut out = self.entry(new)?;
                 out.extend_from_slice(&p::open_bytes(0));
                 Ok(out)
@@ -710,6 +718,52 @@ mod tests {
             -errno::EINVAL
         );
         assert_eq!(get(&mut s), 0x8);
+    }
+
+    #[test]
+    fn an_open_file_survives_unlink_until_release() {
+        let mut s = server();
+        let (err, entry) = call(
+            &mut s,
+            request(
+                op::CREATE,
+                FUSE_ROOT,
+                ROOT_CALLER,
+                &create_body(0o100644, 0, "gone"),
+            ),
+        );
+        assert_eq!(err, 0);
+        let file = entry_nodeid(&entry);
+        assert_eq!(
+            call(
+                &mut s,
+                request(op::WRITE, file, ROOT_CALLER, &write_body(0, b"hello"))
+            )
+            .0,
+            0
+        );
+
+        // Unlink while the handle from CREATE is still open.
+        let (err, _) = call(
+            &mut s,
+            request(op::UNLINK, FUSE_ROOT, ROOT_CALLER, &cname("gone")),
+        );
+        assert_eq!(err, 0);
+        let mut read = alloc::vec![0u8; 40];
+        put_u32(&mut read, 16, 5);
+        let (err, data) = call(&mut s, request(op::READ, file, ROOT_CALLER, &read));
+        assert_eq!(err, 0);
+        assert_eq!(data, b"hello", "the open file still reads");
+
+        // Release the handle: the file goes with its last reference.
+        assert_eq!(
+            call(&mut s, request(op::RELEASE, file, ROOT_CALLER, &[0u8; 16])).0,
+            0
+        );
+        assert_eq!(
+            call(&mut s, request(op::READ, file, ROOT_CALLER, &read)).0,
+            -errno::ENOENT
+        );
     }
 
     #[test]
