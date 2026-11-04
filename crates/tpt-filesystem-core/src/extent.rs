@@ -231,6 +231,21 @@ pub fn free_file<D: BlockDevice>(store: &mut BlockStore<D>, subvol: u64, ino: u6
     Ok(())
 }
 
+/// Lists the runs of inode `ino` in logical order. Each entry holds the logical index of the
+/// run's first block and the run itself.
+pub fn runs<D: BlockDevice>(
+    store: &mut BlockStore<D>,
+    subvol: u64,
+    ino: u64,
+) -> Result<Vec<(u64, Extent)>> {
+    let tree = store.get_tree(tree_id::EXTENT, subvol)?;
+    let mut out = Vec::new();
+    for (k, value) in btree::range(store, &tree, key(ino, 0), key(ino, u64::MAX))? {
+        out.push((k as u64, Extent::decode(&value)?));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

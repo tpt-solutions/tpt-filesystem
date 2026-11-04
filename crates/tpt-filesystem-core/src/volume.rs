@@ -58,6 +58,19 @@ pub struct Volume<D: BlockDevice> {
     cred: Credentials,
 }
 
+/// Outcome of [`Volume::defragment`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DefragReport {
+    /// Regular files examined.
+    pub files: u64,
+    /// Files moved into one consecutive run.
+    pub moved: u64,
+    /// Runs in the examined files before defragmentation.
+    pub runs_before: u64,
+    /// Runs in the examined files afterwards. A file that could not be moved keeps its runs.
+    pub runs_after: u64,
+}
+
 impl<D: BlockDevice> Volume<D> {
     /// Mounts the device and opens the default subvolume.
     pub fn open(dev: D) -> Result<Self> {
@@ -405,6 +418,84 @@ impl<D: BlockDevice> Volume<D> {
             }
             result => result,
         }
+    }
+
+    /// Number of extent runs that map inode `ino`. One run means the file is consecutive on
+    /// the device.
+    pub fn extent_runs(&mut self, ino: u64) -> Result<u64> {
+        Ok(extent::runs(&mut self.store, self.subvolume, ino)?.len() as u64)
+    }
+
+    /// Moves every regular file that is split into several runs into one consecutive run of
+    /// free blocks, then checkpoints. A file whose size has no free run to fit in is left as
+    /// it is.
+    ///
+    /// Each block is copied to its new place and remapped, so the file's contents, sizes,
+    /// holes and attributes do not change. The old blocks are released at the checkpoint.
+    /// Hard links count once. The method needs free space for each moved file at its
+    /// destination, and it changes no inode.
+    pub fn defragment(&mut self) -> Result<DefragReport> {
+        let mut report = DefragReport::default();
+        for ino in self.regular_files()? {
+            report.files += 1;
+            let runs = extent::runs(&mut self.store, self.subvolume, ino)?;
+            report.runs_before += runs.len() as u64;
+            if runs.len() <= 1 {
+                report.runs_after += runs.len() as u64;
+                continue;
+            }
+
+            let total: u64 = runs.iter().map(|(_, run)| run.length).sum();
+            let placed = self.retry_on_full(|vol| vol.store.alloc_data_run(total));
+            let mut to = match placed {
+                Ok(start) => start,
+                Err(Error::NoSpace) => {
+                    report.runs_after += runs.len() as u64;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+
+            for (index, run) in runs {
+                for offset in 0..run.length {
+                    let bytes = self.store.read_data_block(run.physical + offset)?;
+                    self.store.write_data_block(to, &bytes)?;
+                    let previous = extent::set(
+                        &mut self.store,
+                        self.subvolume,
+                        ino,
+                        index + offset,
+                        Extent::single(to),
+                    )?;
+                    if let Some(previous) = previous {
+                        self.store.free_data_block(previous.physical)?;
+                    }
+                    to += 1;
+                }
+            }
+            report.moved += 1;
+            report.runs_after += extent::runs(&mut self.store, self.subvolume, ino)?.len() as u64;
+        }
+        self.commit()?;
+        Ok(report)
+    }
+
+    /// Every regular file in the subvolume, once each, in ascending inode order.
+    fn regular_files(&mut self) -> Result<Vec<u64>> {
+        let mut files = alloc::collections::BTreeSet::new();
+        let mut pending = alloc::vec![ROOT_INODE];
+        while let Some(dir) = pending.pop() {
+            for entry in self.readdir(dir)? {
+                match entry.file_type {
+                    FileType::Regular => {
+                        files.insert(entry.inode);
+                    }
+                    FileType::Directory => pending.push(entry.inode),
+                    _ => {}
+                }
+            }
+        }
+        Ok(files.into_iter().collect())
     }
 
     /// Repairs damaged data blocks of this subvolume from its snapshots.

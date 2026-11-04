@@ -361,6 +361,16 @@ impl<D: BlockDevice> BlockStore<D> {
         Ok(ptr)
     }
 
+    /// Allocates `count` consecutive blocks for file data and returns the first. Returns
+    /// [`Error::NoSpace`] if no free run is that long. Defragmentation uses this to place a
+    /// whole file in one run. Blocks in the run are released like any other allocation if the
+    /// caller never maps them.
+    pub fn alloc_data_run(&mut self, count: u64) -> Result<u64> {
+        let start = self.allocator.alloc(count)?;
+        self.allocated.extend(start..start + count);
+        Ok(start)
+    }
+
     /// Writes one block of file data at `ptr`, which must come from
     /// [`BlockStore::alloc_data_block`], and records its checksum in the checksum tree.
     pub fn write_data_block(&mut self, ptr: u64, bytes: &[u8]) -> Result<()> {
