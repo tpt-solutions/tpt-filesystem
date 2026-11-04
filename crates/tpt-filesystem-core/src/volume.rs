@@ -56,6 +56,11 @@ pub struct Volume<D: BlockDevice> {
     store: BlockStore<D>,
     subvolume: u64,
     cred: Credentials,
+    /// Open references to files, from [`Volume::hold`], by inode number. Not stored on disk.
+    held: alloc::collections::BTreeMap<u64, u64>,
+    /// Files that lost their last name while held. They are released when the last hold drops.
+    /// Not stored on disk; see [`Volume::hold`].
+    orphans: alloc::collections::BTreeSet<u64>,
 }
 
 /// The quotas recorded for one subvolume, as [`Volume::quota_report`] lists them.
@@ -91,6 +96,8 @@ impl<D: BlockDevice> Volume<D> {
             store: BlockStore::open(dev)?,
             subvolume: DEFAULT_SUBVOLUME,
             cred: Credentials::root(),
+            held: Default::default(),
+            orphans: Default::default(),
         })
     }
 
@@ -305,7 +312,7 @@ impl<D: BlockDevice> Volume<D> {
         target.nlink -= 1;
         target.ctime = now;
         if target.nlink == 0 {
-            self.release_inode(entry.inode)?;
+            self.retire(&target)?;
         } else {
             inode::put(&mut self.store, self.subvolume, &target)?;
         }
@@ -740,6 +747,10 @@ impl<D: BlockDevice> Volume<D> {
         if node.is_dir() {
             return Err(Error::IsADirectory);
         }
+        // A file that has lost every name cannot gain one again.
+        if self.orphans.contains(&target) {
+            return Err(Error::NotFound);
+        }
         Self::ensure_mutable(&node)?;
         if directory::lookup(&mut self.store, self.subvolume, parent, name)?.is_some() {
             return Err(Error::AlreadyExists);
@@ -1053,7 +1064,7 @@ impl<D: BlockDevice> Volume<D> {
                 node.nlink -= 1;
                 node.ctime = now;
                 if node.nlink == 0 {
-                    self.release_inode(target.inode)?;
+                    self.retire(&node)?;
                 } else {
                     inode::put(&mut self.store, self.subvolume, &node)?;
                 }
@@ -1129,6 +1140,8 @@ impl<D: BlockDevice> Volume<D> {
             store,
             subvolume: id,
             cred: Credentials::root(),
+            held: Default::default(),
+            orphans: Default::default(),
         })
     }
 
@@ -1260,6 +1273,8 @@ impl<D: BlockDevice> Volume<D> {
             store: BlockStore::open(dev)?,
             subvolume: source,
             cred: Credentials::root(),
+            held: Default::default(),
+            orphans: Default::default(),
         };
         let id = vol.copy_subvolume(name, false)?;
         vol.commit()?;
@@ -1508,6 +1523,46 @@ impl<D: BlockDevice> Volume<D> {
             }
         }
         Ok(false)
+    }
+
+    /// Records an open reference to file `ino`. A held file keeps its data after losing its
+    /// last name, so a process that still has it open can read and write it. The FUSE driver
+    /// holds a file from open or create until release.
+    ///
+    /// Holds are kept in memory, not on disk. A file that is orphaned and still held when the
+    /// image is closed is left unreachable on disk, and `fsck` reports it as an orphan.
+    pub fn hold(&mut self, ino: u64) -> Result<()> {
+        self.existing(ino)?;
+        *self.held.entry(ino).or_insert(0) += 1;
+        Ok(())
+    }
+
+    /// Drops a reference taken with [`Volume::hold`]. When the last reference goes and the file
+    /// has no name left, the file is released now.
+    pub fn unhold(&mut self, ino: u64) -> Result<()> {
+        if let Some(count) = self.held.get_mut(&ino) {
+            *count -= 1;
+            if *count == 0 {
+                self.held.remove(&ino);
+            }
+        }
+        if !self.held.contains_key(&ino) && self.orphans.remove(&ino) {
+            self.release_inode(ino)?;
+        }
+        Ok(())
+    }
+
+    /// Disposes of an inode whose link count has just reached zero. It is released now, unless
+    /// it is held, in which case it is kept as an orphan and released by the last
+    /// [`Volume::unhold`]. `node` carries the new link count, and is written when it is kept.
+    fn retire(&mut self, node: &Inode) -> Result<()> {
+        if self.held.contains_key(&node.number) {
+            inode::put(&mut self.store, self.subvolume, node)?;
+            self.orphans.insert(node.number);
+            Ok(())
+        } else {
+            self.release_inode(node.number)
+        }
     }
 
     /// Frees everything an inode owns (data blocks, extended attributes) and removes it.
