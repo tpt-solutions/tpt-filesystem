@@ -28,6 +28,8 @@ const DEVICE_BYTES: usize = 1024 * 1024;
 struct FaultDevice {
     inner: MemDevice,
     fail_write: Rc<Cell<Option<u64>>>,
+    /// When set, every write from `fail_write` on fails, as on a device that has died.
+    sticky: Rc<Cell<bool>>,
     writes: Rc<Cell<u64>>,
     fail_read: Option<u64>,
     reads: u64,
@@ -38,6 +40,7 @@ impl FaultDevice {
         Self {
             inner,
             fail_write: Rc::new(Cell::new(None)),
+            sticky: Rc::new(Cell::new(false)),
             writes: Rc::new(Cell::new(0)),
             fail_read,
             reads: 0,
@@ -62,7 +65,11 @@ impl BlockDevice for FaultDevice {
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
         let index = self.writes.get();
         self.writes.set(index + 1);
-        if self.fail_write.get() == Some(index) {
+        let fails = match self.fail_write.get() {
+            Some(first) => index == first || (self.sticky.get() && index > first),
+            None => false,
+        };
+        if fails {
             return Err(Error::Io);
         }
         self.inner.write_at(offset, buf)
@@ -135,17 +142,45 @@ fn formatted_image() -> MemDevice {
 /// Runs the workload, failing the write `fail_at` writes after the workload starts.
 /// Returns the workload result, the number of writes it issued, and the image.
 fn run(fail_at: Option<u64>) -> (Result<()>, u64, MemDevice) {
+    run_with(fail_at, false)
+}
+
+/// As [`run`], and when `sticky` is set, every write from the failing one on fails.
+fn run_with(fail_at: Option<u64>, sticky: bool) -> (Result<()>, u64, MemDevice) {
     let device = FaultDevice::new(formatted_image(), None);
     let writes = device.writes.clone();
     let fail = device.fail_write.clone();
+    let sticky_flag = device.sticky.clone();
     let mut vol = Volume::open(device).unwrap();
     let base = writes.get();
     if let Some(k) = fail_at {
         fail.set(Some(base + k));
+        sticky_flag.set(sticky);
     }
     let outcome = workload(&mut vol);
     let issued = writes.get() - base;
     (outcome, issued, vol.into_device().inner)
+}
+
+#[test]
+fn a_device_that_dies_at_any_write_surfaces_as_io_and_the_image_still_mounts() {
+    let (clean, total, _) = run(None);
+    clean.expect("clean workload");
+
+    // Every write from the failing one on fails. A caller that swallowed the first error
+    // and kept writing would reach the image through the later ones, and must not report
+    // success.
+    for index in 0..total {
+        let (outcome, _, image) = run_with(Some(index), true);
+        assert!(
+            matches!(outcome, Err(Error::Io)),
+            "device died at write {index} but the workload returned {outcome:?}"
+        );
+        let mut vol = Volume::open(FaultDevice::new(image, None))
+            .unwrap_or_else(|e| panic!("device died at write {index}: no mount: {e}"));
+        try_files(&mut vol)
+            .unwrap_or_else(|e| panic!("device died at write {index}: root unreadable: {e}"));
+    }
 }
 
 #[test]
