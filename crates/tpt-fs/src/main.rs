@@ -9,6 +9,7 @@
 //! tpt-fs IMAGE quota show [--json]
 //! tpt-fs IMAGE quota set [--blocks N] [--inodes N]
 //! tpt-fs IMAGE quota clear
+//! tpt-fs IMAGE quota owner show|set|clear user|group ID [--blocks N] [--inodes N]
 //! tpt-fs IMAGE grow BYTES
 //! tpt-fs IMAGE send NAME [--base BASE] > stream
 //! tpt-fs IMAGE receive NAME < stream
@@ -32,7 +33,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use tpt_filesystem_core::block::FileDevice;
-use tpt_filesystem_core::quota::{Quota, UNLIMITED};
+use tpt_filesystem_core::quota::{Owner, Quota, UNLIMITED};
 use tpt_filesystem_core::send::{receive, send};
 use tpt_filesystem_core::subvolume::SubvolumeInfo;
 use tpt_filesystem_core::volume::{SubvolumeUsage, Volume};
@@ -45,6 +46,7 @@ const USAGE: &str = "usage:
   tpt-fs IMAGE quota show [--json]
   tpt-fs IMAGE quota set [--blocks N] [--inodes N]
   tpt-fs IMAGE quota clear
+  tpt-fs IMAGE quota owner show|set|clear user|group ID [--blocks N] [--inodes N]
   tpt-fs IMAGE grow BYTES
   tpt-fs IMAGE send NAME [--base BASE] > stream
   tpt-fs IMAGE receive NAME < stream
@@ -241,6 +243,65 @@ fn quota(image: &Path, sub: &str, tail: &[String]) -> Result<(), String> {
             vol.clear_quota().map_err(err)?;
             vol.commit().map_err(err)?;
             println!("quota cleared");
+            Ok(())
+        }
+        "owner" => owner_quota(image, tail),
+        _ => Err(USAGE.into()),
+    }
+}
+
+/// `quota owner show|set|clear user|group ID`, for the default subvolume.
+fn owner_quota(image: &Path, tail: &[String]) -> Result<(), String> {
+    let [action, kind, id, flags @ ..] = tail else {
+        return Err(USAGE.into());
+    };
+    let id = u32::try_from(parse_u64(id)?).map_err(|_| "owner id is too large".to_string())?;
+    let owner = match kind.as_str() {
+        "user" => Owner::User(id),
+        "group" => Owner::Group(id),
+        _ => return Err(USAGE.into()),
+    };
+    match action.as_str() {
+        "show" => {
+            let mut vol = open(image)?;
+            match vol.owner_quota(owner).map_err(err)? {
+                None => println!("no quota"),
+                Some(q) => println!(
+                    "blocks {} of {}, inodes {} of {}",
+                    q.used_blocks,
+                    limit_text(q.limit_blocks),
+                    q.used_inodes,
+                    limit_text(q.limit_inodes)
+                ),
+            }
+            Ok(())
+        }
+        "set" => {
+            let mut blocks = None;
+            let mut inodes = None;
+            let mut rest = flags.iter();
+            while let Some(flag) = rest.next() {
+                let value = rest.next().ok_or(USAGE)?;
+                match flag.as_str() {
+                    "--blocks" => blocks = Some(parse_u64(value)?),
+                    "--inodes" => inodes = Some(parse_u64(value)?),
+                    _ => return Err(USAGE.into()),
+                }
+            }
+            if blocks.is_none() && inodes.is_none() {
+                return Err(USAGE.into());
+            }
+            let mut vol = open(image)?;
+            vol.set_owner_quota(owner, blocks, inodes).map_err(err)?;
+            vol.commit().map_err(err)?;
+            println!("owner quota set");
+            Ok(())
+        }
+        "clear" => {
+            let mut vol = open(image)?;
+            vol.clear_owner_quota(owner).map_err(err)?;
+            vol.commit().map_err(err)?;
+            println!("owner quota cleared");
             Ok(())
         }
         _ => Err(USAGE.into()),
