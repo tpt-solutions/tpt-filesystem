@@ -69,6 +69,23 @@ fn formats_an_image_that_mounts_with_a_root_directory() {
 }
 
 #[test]
+fn the_defaults_make_a_usable_image() {
+    let image = TempImage::new("defaults");
+    let out = mkfs(&[path_str(image.path())]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut volume = Volume::open(FileDevice::open(image.path()).unwrap()).unwrap();
+    assert!(volume.getattr(ROOT_INODE).unwrap().unwrap().is_dir());
+    assert!(
+        volume.free_blocks() > 0,
+        "the default image has no data room"
+    );
+}
+
+#[test]
 fn refuses_to_overwrite_without_force() {
     let image = TempImage::new("overwrite");
     let args = [

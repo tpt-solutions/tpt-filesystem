@@ -4,7 +4,7 @@
 //! Usage: `tpt-filesystem-mkfs [--size SIZE] [--block-size BYTES] [--log-size SIZE]
 //! [--checksum crc32c|sha256] [--force] IMAGE`
 //!
-//! Sizes accept a `K`, `M`, or `G` suffix (powers of 1024). Defaults: 64M image, 4096-byte
+//! Sizes accept a `K`, `M`, or `G` suffix (powers of 1024). Defaults: 256M image, 4096-byte
 //! blocks, a 128M intent log (SPEC.md section 5), and CRC-32C checksums. The image is
 //! created with a root directory. An existing image is only overwritten with `--force`.
 
@@ -20,7 +20,8 @@ use tpt_filesystem_core::mkfs::{FormatOptions, format_with_checksum};
 use tpt_filesystem_core::volume::Volume;
 
 const USAGE: &str = "usage: tpt-filesystem-mkfs [--size SIZE] [--block-size BYTES] [--log-size SIZE] [--checksum crc32c|sha256] [--force] IMAGE";
-const DEFAULT_SIZE: u64 = 64 << 20;
+/// Must exceed the default intent log, or the default image has no room for data.
+const DEFAULT_SIZE: u64 = 256 << 20;
 const DEFAULT_BLOCK_SIZE: u32 = 4096;
 const DEFAULT_LOG_SIZE: u64 = 128 << 20;
 
