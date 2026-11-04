@@ -136,7 +136,10 @@ Two methods work today.
 
 - One device only. There is no pooling, mirroring, or device replacement. A failed device
   means restoring from backup.
-- No shrink, reflinks, defragmentation, or user and group quotas.
+- No shrink, reflinks, or user and group quotas.
+- Defragmentation (`tpt-fs IMAGE defrag`) moves each split file into one free run. It needs
+  a free run as long as the file, so on a nearly full image some files stay split. Run it on
+  an unmounted image.
 - Single-writer: the store has one writer at a time, so concurrency does not add throughput.
 - Torn writes inside one block are not modelled by the crash tests. Checksums detect them,
   but do not repair them without a snapshot or backup.

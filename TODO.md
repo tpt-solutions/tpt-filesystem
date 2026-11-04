@@ -139,7 +139,7 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [x] Send/receive (full + incremental) — `send.rs`, `tpt-fs send` and `receive`. Path-based stream: a full stream rebuilds a subvolume, and an incremental stream applies changes to a base snapshot with the same manifest digest. Receive checks the digest of the rebuilt tree and deletes a partial subvolume on failure. Tests in `tests/send_receive.rs`. **Not done:** streams that keep hard links and inode numbers (a block-level format)
 - [~] Online grow; offline shrink — grow is done (`Volume::grow`, `tpt-fs IMAGE grow SIZE`): the device must be large enough, the new blocks are free after a commit, and the new space takes data (tests in `tests/grow.rs`). **Not done:** shrink
 - [ ] Reflinks (shared extents)
-- [ ] Defrag tool
+- [x] Defrag tool — `Volume::defragment` moves each regular file split into several runs into one consecutive run of free blocks, when a free run that long exists, then checkpoints. Contents, sizes, holes and inodes are unchanged; a file with no room is left alone. `tpt-fs IMAGE defrag` prints the counts. Tests in `tests/defrag.rs`. **Not done:** scheduled or online defragmentation (the CLI needs an unmounted image), and moving a split file that has no free run as long as itself
 - [~] `tpt-fs` management CLI unification (snapshot/subvolume/device/quota) — `crates/tpt-fs` covers subvolume list, snapshot, delete and usage, quota show, set and clear, and grow. **Not done:** device commands (no multi-device yet), and `fsck` and `scrub` are still separate commands
 - [~] JSON output for tooling — `tpt-fs` writes JSON with `--json` for subvolume list and usage, and quota show
 
