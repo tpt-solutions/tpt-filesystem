@@ -87,8 +87,7 @@ Owner quotas limit the files one user or group holds in a subvolume. They are se
 `tpt-fs IMAGE quota owner set user|group ID --blocks N --inodes N`, and checked with
 `quota owner show`. A file counts against its owner in its inode, so `chown` moves its usage,
 and a chown is refused if the new owner has no room. Owner quotas are per subvolume. Fsck
-checks the subvolume quota counters and fixes them with `--repair`, but it does not yet check
-owner-quota counters.
+checks the subvolume and owner quota counters, and `--repair` fixes them.
 
 ## Capacity
 
