@@ -265,9 +265,10 @@ pub fn write_bytes(size: u32) -> [u8; 8] {
     b
 }
 
-/// Writes a `struct fuse_getxattr_out` (16 bytes), used when the caller probes the size.
-pub fn xattr_size_bytes(size: u32) -> [u8; 16] {
-    let mut b = [0u8; 16];
+/// Writes a `struct fuse_getxattr_out` (8 bytes: a size and padding), used when the caller
+/// probes the size. The kernel rejects a reply of any other length, so this must stay 8.
+pub fn xattr_size_bytes(size: u32) -> [u8; 8] {
+    let mut b = [0u8; 8];
     put_u32(&mut b, 0, size);
     b
 }

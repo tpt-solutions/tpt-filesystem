@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use tpt_filesystem_core::Error;
 use tpt_filesystem_core::block::BlockDevice;
 use tpt_filesystem_core::inode::FileType as CoreType;
-use tpt_filesystem_core::layout::put_u32;
+use tpt_filesystem_core::layout::{get_u32, put_u32};
 use tpt_filesystem_core::permissions::Credentials;
 use tpt_filesystem_core::volume::Volume;
 
@@ -28,6 +28,49 @@ const IOCTL_OUT_LEN: usize = 16;
 /// `FS_IOC_GETFLAGS` and `FS_IOC_SETFLAGS`, without their size bits.
 const FS_IOC_GETFLAGS: u32 = 0x6601;
 const FS_IOC_SETFLAGS: u32 = 0x6602;
+/// `FS_IOC_FSGETXATTR` and `FS_IOC_FSSETXATTR`, without their size bits. These are the newer
+/// interface that current `lsattr` and `chattr` use.
+const FS_IOC_FSGETXATTR: u32 = 0x581f;
+const FS_IOC_FSSETXATTR: u32 = 0x5820;
+/// Bytes in a `struct fsxattr`.
+const FSX_LEN: usize = 28;
+/// `FS_XFLAG_*` bits in `fsx_xflags`, and the inode flags they stand for.
+const FS_XFLAG_IMMUTABLE: u32 = 0x8;
+const FS_XFLAG_APPEND: u32 = 0x10;
+const FS_XFLAG_NODUMP: u32 = 0x80;
+const XFLAG_MAP: [(u32, u32); 3] = [
+    (
+        FS_XFLAG_IMMUTABLE,
+        tpt_filesystem_core::inode::FLAG_IMMUTABLE,
+    ),
+    (
+        FS_XFLAG_APPEND,
+        tpt_filesystem_core::inode::FLAG_APPEND_ONLY,
+    ),
+    (FS_XFLAG_NODUMP, tpt_filesystem_core::inode::FLAG_NODUMP),
+];
+
+/// The `FS_XFLAG_*` bits that stand for the inode flags `flags`.
+fn to_xflags(flags: u32) -> u32 {
+    XFLAG_MAP
+        .iter()
+        .filter(|(_, flag)| flags & flag != 0)
+        .fold(0, |acc, (xflag, _)| acc | xflag)
+}
+
+/// The inode flags that the `FS_XFLAG_*` bits `xflags` stand for, or `None` if `xflags` has a
+/// bit this build does not know.
+fn from_xflags(xflags: u32) -> Option<u32> {
+    if xflags & !XFLAG_MAP.iter().fold(0, |acc, (x, _)| acc | x) != 0 {
+        return None;
+    }
+    Some(
+        XFLAG_MAP
+            .iter()
+            .filter(|(xflag, _)| xflags & xflag != 0)
+            .fold(0, |acc, (_, flag)| acc | flag),
+    )
+}
 
 fn core<T>(result: tpt_filesystem_core::Result<T>) -> Result<T, i32> {
     result.map_err(errno::of)
@@ -327,43 +370,58 @@ impl<D: BlockDevice> Server<D> {
         self.attr_out(ino)
     }
 
-    /// The attribute-flag ioctls, FS_IOC_GETFLAGS and FS_IOC_SETFLAGS, which lsattr and chattr
-    /// use. Their argument is a `long`: 8 bytes on 64-bit Linux and 4 on 32-bit, and the
-    /// command number carries that size, so both widths are accepted.
+    /// The attribute-flag ioctls: FS_IOC_FSGETXATTR and FS_IOC_FSSETXATTR, which current lsattr
+    /// and chattr use, and the older FS_IOC_GETFLAGS and FS_IOC_SETFLAGS. The flags fit in 32
+    /// bits, but the argument may be a `long`, so the kernel's sizes
+    /// decide how many bytes move. The kernel passed 4 bytes in a test on Linux 6.18 (see
+    /// `in_size` and `out_size` below), so the reply and the input use the smaller of the
+    /// kernel's size and 8.
     ///
     /// The request is the fixed `fuse_ioctl_in` header, then the input data. The reply is a
-    /// 16-byte `fuse_ioctl_out` header, then the output data. This relies on the kernel's
-    /// fixed-size handling of these commands. It is not yet verified on a Linux kernel.
+    /// 16-byte `fuse_ioctl_out` header, then the output data.
     fn ioctl(&mut self, ino: u64, body: &[u8], now: u64) -> Res {
         let cmd = arg_u32(body, 12)?;
         let in_size = arg_u32(body, 24)? as usize;
         let out_size = arg_u32(body, 28)? as usize;
         let data = body.get(IOCTL_IN_LEN..).ok_or(errno::EINVAL)?;
         let number = cmd & 0xFFFF;
-        if number != FS_IOC_GETFLAGS && number != FS_IOC_SETFLAGS {
-            return Err(errno::ENOTTY);
-        }
-        let width = ((cmd >> 16) & 0x3FFF) as usize;
-        if width != 4 && width != 8 {
-            return Err(errno::EINVAL);
-        }
         let mut reply = alloc::vec![0u8; IOCTL_OUT_LEN];
-        if number == FS_IOC_GETFLAGS {
-            if out_size < width {
+        if number == FS_IOC_FSGETXATTR {
+            if out_size < FSX_LEN {
                 return Err(errno::EINVAL);
             }
             let flags = core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?.flags;
+            let mut fsx = [0u8; FSX_LEN];
+            put_u32(&mut fsx, 0, to_xflags(flags));
+            put_u32(&mut reply, 8, 0); // no input vectors
+            put_u32(&mut reply, 12, 1); // one output vector: the fsxattr
+            reply.extend_from_slice(&fsx[..out_size.min(FSX_LEN)]);
+        } else if number == FS_IOC_FSSETXATTR {
+            if in_size < FSX_LEN || data.len() < FSX_LEN {
+                return Err(errno::EINVAL);
+            }
+            let flags = from_xflags(get_u32(data, 0)).ok_or(errno::EINVAL)?;
+            core(self.vol.set_flags(ino, flags, now))?;
+        } else if number == FS_IOC_GETFLAGS {
+            if out_size < 4 {
+                return Err(errno::EINVAL);
+            }
+            let flags = core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?.flags;
+            let bytes = u64::from(flags).to_le_bytes();
             put_u32(&mut reply, 8, 0); // no input vectors
             put_u32(&mut reply, 12, 1); // one output vector: the flags
-            reply.extend_from_slice(&u64::from(flags).to_le_bytes()[..width]);
-        } else {
-            if in_size < width || data.len() < width {
+            reply.extend_from_slice(&bytes[..out_size.min(8)]);
+        } else if number == FS_IOC_SETFLAGS {
+            let n = in_size.min(8);
+            if in_size < 4 || data.len() < n {
                 return Err(errno::EINVAL);
             }
             let mut value = [0u8; 8];
-            value[..width].copy_from_slice(&data[..width]);
+            value[..n].copy_from_slice(&data[..n]);
             let flags = u64::from_le_bytes(value) as u32;
             core(self.vol.set_flags(ino, flags, now))?;
+        } else {
+            return Err(errno::ENOTTY);
         }
         Ok(reply)
     }
@@ -595,6 +653,66 @@ mod tests {
     }
 
     #[test]
+    fn fsxattr_ioctls_round_trip_the_attribute_flags() {
+        let mut s = server();
+        let (err, entry) = call(
+            &mut s,
+            request(
+                op::CREATE,
+                FUSE_ROOT,
+                ROOT_CALLER,
+                &create_body(0o100644, 0, "fx"),
+            ),
+        );
+        assert_eq!(err, 0);
+        let file = entry_nodeid(&entry);
+
+        // FS_IOC_FSGETXATTR: the reply is the ioctl header, then the 28-byte fsxattr.
+        let get = |s: &mut Server<MemDevice>| {
+            let cmd = (28 << 16) | 0x8000_0000 | 0x581f;
+            let (err, body) = call(
+                s,
+                request(op::IOCTL, file, ROOT_CALLER, &ioctl_body(cmd, 28, &[])),
+            );
+            assert_eq!(err, 0);
+            get_u32(&body, 16)
+        };
+        assert_eq!(get(&mut s), 0);
+
+        // FS_IOC_FSSETXATTR sets immutable (FS_XFLAG_IMMUTABLE, 0x8).
+        let mut fsx = alloc::vec![0u8; 28];
+        put_u32(&mut fsx, 0, 0x8);
+        let cmd = (28 << 16) | 0x4000_0000 | 0x5820;
+        assert_eq!(
+            call(
+                &mut s,
+                request(op::IOCTL, file, ROOT_CALLER, &ioctl_body(cmd, 0, &fsx))
+            )
+            .0,
+            0
+        );
+        assert_eq!(get(&mut s), 0x8);
+
+        let (err, _) = call(
+            &mut s,
+            request(op::WRITE, file, ROOT_CALLER, &write_body(0, b"x")),
+        );
+        assert_eq!(err, -errno::EPERM);
+
+        // A bit this build does not know is refused, and nothing changes.
+        put_u32(&mut fsx, 0, 0x8 | 0x4000_0000);
+        assert_eq!(
+            call(
+                &mut s,
+                request(op::IOCTL, file, ROOT_CALLER, &ioctl_body(cmd, 0, &fsx))
+            )
+            .0,
+            -errno::EINVAL
+        );
+        assert_eq!(get(&mut s), 0x8);
+    }
+
+    #[test]
     fn create_write_read_round_trip_with_umask() {
         let mut s = server();
         let (err, entry) = call(
@@ -789,6 +907,7 @@ mod tests {
         let (err, size) = call(&mut s, request(op::GETXATTR, file, ROOT_CALLER, &probe));
         assert_eq!(err, 0);
         assert_eq!(get_u32(&size, 0), 3);
+        assert_eq!(size.len(), 8, "fuse_getxattr_out is 8 bytes");
 
         let mut fetch = alloc::vec![0u8; 8];
         put_u32(&mut fetch, 0, 3);
