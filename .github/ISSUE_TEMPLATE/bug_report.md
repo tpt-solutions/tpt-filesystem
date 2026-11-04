@@ -12,4 +12,4 @@ labels: bug
 
 **Environment:** OS, kernel, tpt-filesystem commit or version
 
-**Data impact:** does this cause data loss, corruption, or an unmountable filesystem? (If so, consider SECURITY.md first.)
+**Data impact:** does this cause data loss, corruption, or an unmountable filesystem? (If so, describe it without posting exploit details publicly.)

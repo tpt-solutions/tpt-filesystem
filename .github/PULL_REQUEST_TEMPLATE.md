@@ -2,7 +2,6 @@
 
 ## Checklist
 
-- [ ] Commits are signed off (`git commit -s`), per CONTRIBUTING.md
 - [ ] `cargo fmt --all -- --check` passes
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes
 - [ ] `cargo test --workspace` passes
