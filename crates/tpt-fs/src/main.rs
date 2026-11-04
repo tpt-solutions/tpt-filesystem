@@ -12,6 +12,7 @@
 //! tpt-fs IMAGE grow BYTES
 //! tpt-fs IMAGE send NAME [--base BASE] > stream
 //! tpt-fs IMAGE receive NAME < stream
+//! tpt-fs IMAGE defrag
 //! ```
 //!
 //! Subvolume, snapshot and quota commands act on the default subvolume, which is where the
@@ -46,7 +47,8 @@ const USAGE: &str = "usage:
   tpt-fs IMAGE quota clear
   tpt-fs IMAGE grow BYTES
   tpt-fs IMAGE send NAME [--base BASE] > stream
-  tpt-fs IMAGE receive NAME < stream";
+  tpt-fs IMAGE receive NAME < stream
+  tpt-fs IMAGE defrag";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -74,8 +76,19 @@ fn run(args: &[String]) -> Result<(), String> {
         [cmd, size] if cmd == "grow" => grow(image, size),
         [cmd, name, tail @ ..] if cmd == "send" => send_stream(image, name, tail),
         [cmd, name] if cmd == "receive" => receive_stream(image, name),
+        [cmd] if cmd == "defrag" => defrag(image),
         _ => Err(USAGE.into()),
     }
+}
+
+fn defrag(image: &Path) -> Result<(), String> {
+    let mut vol = open(image)?;
+    let report = vol.defragment().map_err(err)?;
+    println!(
+        "defragmented {} of {} files: {} runs before, {} after",
+        report.moved, report.files, report.runs_before, report.runs_after
+    );
+    Ok(())
 }
 
 /// Looks up a subvolume id by name.
