@@ -153,7 +153,8 @@ block.
   files with no such run stay split.
 - Compression is deferred (SPEC B38): one physical block per logical block means compressing a block saves no space. Only the block cache exists (4096 blocks by default).
 - Metadata is not repaired. `fsck --repair` fixes only what has one right answer (SPEC B42).
-- Quotas are per subvolume: user and group quotas are not built.
+- Subvolume quotas are per subvolume. User and group quotas (`tpt-fs quota owner`) are per
+  subvolume too, and fsck does not check their counters yet.
 - File attribute flags (immutable, append-only, no-dump) work through the library, but there
   is no `tpt-fs` command or FUSE flags ioctl for them yet.
 - Writes are serialized (`SharedVolume`), not parallel.

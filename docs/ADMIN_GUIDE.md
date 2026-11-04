@@ -83,8 +83,12 @@ tpt-fs IMAGE quota clear
 ```
 
 Limits apply to new allocations, and existing usage counts from the time the quota is set.
-User and group quotas do not exist. Quota counters are checked by fsck and fixed by
-`--repair`.
+Owner quotas limit the files one user or group holds in a subvolume. They are set with
+`tpt-fs IMAGE quota owner set user|group ID --blocks N --inodes N`, and checked with
+`quota owner show`. A file counts against its owner in its inode, so `chown` moves its usage,
+and a chown is refused if the new owner has no room. Owner quotas are per subvolume. Fsck
+checks the subvolume quota counters and fixes them with `--repair`, but it does not yet check
+owner-quota counters.
 
 ## Capacity
 
@@ -136,7 +140,7 @@ Two methods work today.
 
 - One device only. There is no pooling, mirroring, or device replacement. A failed device
   means restoring from backup.
-- No shrink, reflinks, or user and group quotas.
+- No shrink or reflinks.
 - Defragmentation (`tpt-fs IMAGE defrag`) moves each split file into one free run. It needs
   a free run as long as the file, so on a nearly full image some files stay split. Run it on
   an unmounted image.
