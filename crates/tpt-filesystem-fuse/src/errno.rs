@@ -24,6 +24,8 @@ pub const ENOTDIR: i32 = 20;
 pub const EISDIR: i32 = 21;
 /// Invalid argument.
 pub const EINVAL: i32 = 22;
+/// Inappropriate ioctl for device.
+pub const ENOTTY: i32 = 25;
 /// File too large.
 pub const EFBIG: i32 = 27;
 /// No space left on device.

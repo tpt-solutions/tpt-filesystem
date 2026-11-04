@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use tpt_filesystem_core::Error;
 use tpt_filesystem_core::block::BlockDevice;
 use tpt_filesystem_core::inode::FileType as CoreType;
+use tpt_filesystem_core::layout::put_u32;
 use tpt_filesystem_core::permissions::Credentials;
 use tpt_filesystem_core::volume::Volume;
 
@@ -19,6 +20,14 @@ use crate::errno;
 use crate::protocol::{self as p, InHeader, op, setattr};
 
 type Res = Result<Vec<u8>, i32>;
+
+/// Bytes in a `fuse_ioctl_in` header, before any input data.
+const IOCTL_IN_LEN: usize = 32;
+/// Bytes in a `fuse_ioctl_out` header, before any output data.
+const IOCTL_OUT_LEN: usize = 16;
+/// `FS_IOC_GETFLAGS` and `FS_IOC_SETFLAGS`, without their size bits.
+const FS_IOC_GETFLAGS: u32 = 0x6601;
+const FS_IOC_SETFLAGS: u32 = 0x6602;
 
 fn core<T>(result: tpt_filesystem_core::Result<T>) -> Result<T, i32> {
     result.map_err(errno::of)
@@ -104,6 +113,7 @@ impl<D: BlockDevice> Server<D> {
             }
             op::GETATTR => self.attr_out(ino),
             op::SETATTR => self.setattr(ino, body, now),
+            op::IOCTL => self.ioctl(ino, body, now),
             op::READLINK => Ok(core(self.vol.readlink(ino))?.into_bytes()),
             op::SYMLINK => {
                 let (name, rest) = text(body)?;
@@ -317,6 +327,47 @@ impl<D: BlockDevice> Server<D> {
         self.attr_out(ino)
     }
 
+    /// The attribute-flag ioctls, FS_IOC_GETFLAGS and FS_IOC_SETFLAGS, which lsattr and chattr
+    /// use. Their argument is a `long`: 8 bytes on 64-bit Linux and 4 on 32-bit, and the
+    /// command number carries that size, so both widths are accepted.
+    ///
+    /// The request is the fixed `fuse_ioctl_in` header, then the input data. The reply is a
+    /// 16-byte `fuse_ioctl_out` header, then the output data. This relies on the kernel's
+    /// fixed-size handling of these commands. It is not yet verified on a Linux kernel.
+    fn ioctl(&mut self, ino: u64, body: &[u8], now: u64) -> Res {
+        let cmd = arg_u32(body, 12)?;
+        let in_size = arg_u32(body, 24)? as usize;
+        let out_size = arg_u32(body, 28)? as usize;
+        let data = body.get(IOCTL_IN_LEN..).ok_or(errno::EINVAL)?;
+        let number = cmd & 0xFFFF;
+        if number != FS_IOC_GETFLAGS && number != FS_IOC_SETFLAGS {
+            return Err(errno::ENOTTY);
+        }
+        let width = ((cmd >> 16) & 0x3FFF) as usize;
+        if width != 4 && width != 8 {
+            return Err(errno::EINVAL);
+        }
+        let mut reply = alloc::vec![0u8; IOCTL_OUT_LEN];
+        if number == FS_IOC_GETFLAGS {
+            if out_size < width {
+                return Err(errno::EINVAL);
+            }
+            let flags = core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?.flags;
+            put_u32(&mut reply, 8, 0); // no input vectors
+            put_u32(&mut reply, 12, 1); // one output vector: the flags
+            reply.extend_from_slice(&u64::from(flags).to_le_bytes()[..width]);
+        } else {
+            if in_size < width || data.len() < width {
+                return Err(errno::EINVAL);
+            }
+            let mut value = [0u8; 8];
+            value[..width].copy_from_slice(&data[..width]);
+            let flags = u64::from_le_bytes(value) as u32;
+            core(self.vol.set_flags(ino, flags, now))?;
+        }
+        Ok(reply)
+    }
+
     fn readdir(&mut self, ino: u64, body: &[u8]) -> Res {
         let offset = arg_u64(body, 8)?;
         let size = arg_u32(body, 16)? as usize;
@@ -460,6 +511,83 @@ mod tests {
         assert_eq!(err, 0);
         assert_eq!(get_u32(&out, 0), p::KERNEL_MAJOR);
         assert_eq!(get_u32(&out, 4), p::KERNEL_MINOR);
+    }
+
+    fn ioctl_body(cmd: u32, out_size: u32, data: &[u8]) -> Vec<u8> {
+        let mut body = alloc::vec![0u8; 32];
+        put_u32(&mut body, 12, cmd);
+        put_u32(&mut body, 24, data.len() as u32);
+        put_u32(&mut body, 28, out_size);
+        body.extend_from_slice(data);
+        body
+    }
+
+    #[test]
+    fn attribute_flags_round_trip_through_the_ioctls() {
+        let mut s = server();
+        let (err, entry) = call(
+            &mut s,
+            request(
+                op::CREATE,
+                FUSE_ROOT,
+                ROOT_CALLER,
+                &create_body(0o100644, 0, "f"),
+            ),
+        );
+        assert_eq!(err, 0);
+        let file = entry_nodeid(&entry);
+        let get = |s: &mut Server<MemDevice>, width: u32| {
+            let cmd = (width << 16) | 0x8000_0000 | 0x6601;
+            let (err, body) = call(
+                s,
+                request(op::IOCTL, file, ROOT_CALLER, &ioctl_body(cmd, width, &[])),
+            );
+            assert_eq!(err, 0);
+            // The reply is the 16-byte ioctl header, then the flags.
+            assert_eq!(get_u32(&body, 0), 0, "ioctl result");
+            u64::from(get_u32(&body, 16))
+        };
+        assert_eq!(get(&mut s, 8), 0);
+
+        // Set immutable (0x10) with the 8-byte argument.
+        let set = |s: &mut Server<MemDevice>, width: u32, flags: u64| {
+            let cmd = (width << 16) | 0x4000_0000 | 0x6602;
+            let data = flags.to_le_bytes();
+            call(
+                s,
+                request(
+                    op::IOCTL,
+                    file,
+                    ROOT_CALLER,
+                    &ioctl_body(cmd, 0, &data[..width as usize]),
+                ),
+            )
+        };
+        assert_eq!(set(&mut s, 8, 0x10).0, 0);
+        assert_eq!(get(&mut s, 8), 0x10);
+
+        // An immutable file refuses a write, even from root.
+        let write = write_body(0, b"x");
+        let (err, _) = call(&mut s, request(op::WRITE, file, ROOT_CALLER, &write));
+        assert_eq!(err, -errno::EACCES, "replies carry negated errno values");
+
+        // Clearing the flag lets the write through again.
+        assert_eq!(set(&mut s, 8, 0).0, 0);
+        assert_eq!(get(&mut s, 8), 0);
+        let (err, _) = call(&mut s, request(op::WRITE, file, ROOT_CALLER, &write));
+        assert_eq!(err, 0);
+
+        // The 4-byte form, used by 32-bit kernels, sets the no-dump flag (0x40).
+        assert_eq!(set(&mut s, 4, 0x40).0, 0);
+        assert_eq!(get(&mut s, 4), 0x40);
+
+        // Any other ioctl is not ours.
+        let tcgets = 0x5401;
+        let (err, _) = call(
+            &mut s,
+            request(op::IOCTL, file, ROOT_CALLER, &ioctl_body(tcgets, 8, &[])),
+        );
+        assert_eq!(err, -errno::ENOTTY);
     }
 
     #[test]

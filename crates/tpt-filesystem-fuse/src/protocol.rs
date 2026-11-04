@@ -92,6 +92,8 @@ pub mod op {
     pub const DESTROY: u32 = 38;
     /// Drop many inode references at once. No reply.
     pub const BATCH_FORGET: u32 = 42;
+    /// An ioctl on a file. Used for the attribute flags (lsattr and chattr).
+    pub const IOCTL: u32 = 39;
 }
 
 /// `SETATTR` valid-mask bits.
