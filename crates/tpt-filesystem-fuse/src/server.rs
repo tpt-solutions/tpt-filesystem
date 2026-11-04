@@ -248,7 +248,12 @@ impl<D: BlockDevice> Server<D> {
                 core(self.vol.sync())?;
                 Ok(Vec::new())
             }
-            op::FLUSH | op::RELEASEDIR | op::FSYNCDIR => Ok(Vec::new()),
+            // A directory fsync makes its name changes durable, so it checkpoints like fsync.
+            op::FSYNCDIR => {
+                core(self.vol.sync())?;
+                Ok(Vec::new())
+            }
+            op::FLUSH | op::RELEASEDIR => Ok(Vec::new()),
             op::OPENDIR => {
                 let node = core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?;
                 if !node.is_dir() {

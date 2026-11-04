@@ -39,13 +39,18 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let vol = match Volume::open(dev) {
+    let mut vol = match Volume::open(dev) {
         Ok(vol) => vol,
         Err(e) => {
             eprintln!("cannot mount {image}: {e}");
             return ExitCode::FAILURE;
         }
     };
+    // Files unlinked while open before the last shutdown have no holder now: free them.
+    if let Err(e) = vol.recover_orphans() {
+        eprintln!("cannot release orphaned files in {image}: {e}");
+        return ExitCode::FAILURE;
+    }
 
     let mut server = Server::new(vol, clock);
     match mount_and_serve(&mut server, Path::new(mountpoint)) {
