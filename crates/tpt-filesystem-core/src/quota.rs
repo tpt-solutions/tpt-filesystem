@@ -11,7 +11,7 @@
 //!
 //! Owner quotas ([`Owner`]) limit the files of one user or group within one subvolume. A
 //! file counts against its owner in its inode. They are kept in the same tree, under keys
-//! that subvolume quotas do not use. Fsck does not yet check owner-quota counters.
+//! that subvolume quotas do not use. Fsck checks their counters.
 
 use crate::block::BlockDevice;
 use crate::btree::{self, Key};
@@ -82,6 +82,38 @@ pub enum Owner {
     User(u32),
     /// Every file owned by this group ID.
     Group(u32),
+}
+
+impl core::fmt::Display for Owner {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Owner::User(id) => write!(f, "user {id}"),
+            Owner::Group(id) => write!(f, "group {id}"),
+        }
+    }
+}
+
+/// Every owner quota of subvolume `subvol`, with its quota.
+pub fn owner_quotas<D: BlockDevice>(
+    store: &mut BlockStore<D>,
+    subvol: u64,
+) -> Result<Vec<(Owner, Quota)>> {
+    let tree = store.get_tree(tree_id::QUOTA, 0)?;
+    let mut out = Vec::new();
+    for kind in [1u8, 2] {
+        let from = (Key::from(kind) << 96) | (Key::from(subvol) << 32);
+        let to = from | Key::from(u32::MAX);
+        for (key, value) in btree::range(store, &tree, from, to)? {
+            let id = key as u32;
+            let owner = if kind == 1 {
+                Owner::User(id)
+            } else {
+                Owner::Group(id)
+            };
+            out.push((owner, Quota::decode(&value)?));
+        }
+    }
+    Ok(out)
 }
 
 /// Key of the owner quota of `owner` in subvolume `subvol`. Layout: the owner kind in bits

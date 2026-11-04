@@ -148,6 +148,28 @@ pub enum Problem {
         /// Count found by the walk.
         found: u64,
     },
+    /// An owner quota's count of data blocks disagrees with the blocks the owner's files map.
+    OwnerQuotaBlocks {
+        /// Subvolume id.
+        subvolume: u64,
+        /// The user or group the quota is for.
+        owner: quota::Owner,
+        /// Count stored in the quota.
+        stored: u64,
+        /// Count found by the walk.
+        found: u64,
+    },
+    /// An owner quota's count of inodes disagrees with the inodes the owner holds.
+    OwnerQuotaInodes {
+        /// Subvolume id.
+        subvolume: u64,
+        /// The user or group the quota is for.
+        owner: quota::Owner,
+        /// Count stored in the quota.
+        stored: u64,
+        /// Count found by the walk.
+        found: u64,
+    },
     /// The blocks in use do not add up to the device: the fixed areas, the reachable blocks,
     /// and the free list disagree.
     Accounting {
@@ -236,6 +258,24 @@ impl core::fmt::Display for Problem {
                 f,
                 "subvolume {subvolume}: quota counts {stored} inodes, expected {found}"
             ),
+            Problem::OwnerQuotaBlocks {
+                subvolume,
+                owner,
+                stored,
+                found,
+            } => write!(
+                f,
+                "subvolume {subvolume}: quota of {owner} counts {stored} data blocks, expected {found}"
+            ),
+            Problem::OwnerQuotaInodes {
+                subvolume,
+                owner,
+                stored,
+                found,
+            } => write!(
+                f,
+                "subvolume {subvolume}: quota of {owner} counts {stored} inodes, expected {found}"
+            ),
             Problem::Accounting { expected, found } => {
                 write!(f, "{found} blocks in use, expected {expected}")
             }
@@ -302,6 +342,7 @@ pub fn check<D: BlockDevice>(store: &mut BlockStore<D>) -> Result<FsckReport> {
         report.subvolumes += 1;
         check_subvolume(store, id, &free, &mut mapped, &mut report)?;
         check_quota(store, id, &mut report)?;
+        check_owner_quotas(store, id, &mut report)?;
     }
 
     check_checksums(store, &mapped, &mut report)?;
@@ -456,6 +497,65 @@ fn check_extents<D: BlockDevice>(
     Ok(())
 }
 
+/// Compares the usage of each owner quota of a subvolume with what its files hold. A file's
+/// blocks are the blocks its extents map, and it counts against the owner in its inode.
+fn check_owner_quotas<D: BlockDevice>(
+    store: &mut BlockStore<D>,
+    subvol: u64,
+    report: &mut FsckReport,
+) -> Result<()> {
+    let quotas = quota::owner_quotas(store, subvol)?;
+    if quotas.is_empty() {
+        return Ok(());
+    }
+
+    let mut mapped: BTreeMap<u64, u64> = BTreeMap::new();
+    let extents = store.get_tree(tree_id::EXTENT, subvol)?;
+    for (key, value) in btree::range(store, &extents, 0, Key::MAX)? {
+        *mapped.entry((key >> 64) as u64).or_insert(0) += Extent::decode(&value)?.length;
+    }
+
+    // Usage per owner, keyed by (kind, id) with kind 1 for users and 2 for groups.
+    let mut usage: BTreeMap<(u8, u32), (u64, u64)> = BTreeMap::new();
+    let inodes = store.get_tree(tree_id::INODE, subvol)?;
+    // Key 0 is the inode counter, not an inode, so the walk starts at 1.
+    for (key, _) in btree::range(store, &inodes, 1, Key::MAX)? {
+        let ino = key as u64;
+        let node = inode::get(store, subvol, ino)?.ok_or(Error::CorruptNode)?;
+        let blocks = mapped.get(&ino).copied().unwrap_or(0);
+        for owner in [(1u8, node.uid), (2u8, node.gid)] {
+            let held = usage.entry(owner).or_insert((0, 0));
+            held.0 += blocks;
+            held.1 += 1;
+        }
+    }
+
+    for (owner, quota) in quotas {
+        let key = match owner {
+            quota::Owner::User(id) => (1u8, id),
+            quota::Owner::Group(id) => (2u8, id),
+        };
+        let (blocks, inodes) = usage.get(&key).copied().unwrap_or((0, 0));
+        if quota.used_blocks != blocks {
+            report.problems.push(Problem::OwnerQuotaBlocks {
+                subvolume: subvol,
+                owner,
+                stored: quota.used_blocks,
+                found: blocks,
+            });
+        }
+        if quota.used_inodes != inodes {
+            report.problems.push(Problem::OwnerQuotaInodes {
+                subvolume: subvol,
+                owner,
+                stored: quota.used_inodes,
+                found: inodes,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Compares the usage counts of a subvolume's quota, if it has one, with what the walk finds.
 fn check_quota<D: BlockDevice>(
     store: &mut BlockStore<D>,
@@ -598,6 +698,30 @@ pub fn repair<D: BlockDevice>(store: &mut BlockStore<D>, now: u64) -> Result<Rep
                 if let Some(mut quota) = quota::get(store, *subvolume)? {
                     quota.used_inodes = *found;
                     quota::put(store, *subvolume, &quota)?;
+                    fixed.push(problem.clone());
+                }
+            }
+            Problem::OwnerQuotaBlocks {
+                subvolume,
+                owner,
+                found,
+                ..
+            } => {
+                if let Some(mut quota) = quota::get_owner(store, *subvolume, *owner)? {
+                    quota.used_blocks = *found;
+                    quota::put_owner(store, *subvolume, *owner, &quota)?;
+                    fixed.push(problem.clone());
+                }
+            }
+            Problem::OwnerQuotaInodes {
+                subvolume,
+                owner,
+                found,
+                ..
+            } => {
+                if let Some(mut quota) = quota::get_owner(store, *subvolume, *owner)? {
+                    quota.used_inodes = *found;
+                    quota::put_owner(store, *subvolume, *owner, &quota)?;
                     fixed.push(problem.clone());
                 }
             }
