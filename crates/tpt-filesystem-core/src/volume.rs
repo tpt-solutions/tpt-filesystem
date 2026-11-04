@@ -58,6 +58,19 @@ pub struct Volume<D: BlockDevice> {
     cred: Credentials,
 }
 
+/// The quotas recorded for one subvolume, as [`Volume::quota_report`] lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubvolumeQuotas {
+    /// Subvolume id.
+    pub subvolume: u64,
+    /// Subvolume name.
+    pub name: String,
+    /// The subvolume quota, if it has one.
+    pub quota: Option<Quota>,
+    /// Owner quotas, in kind and id order.
+    pub owners: Vec<(Owner, Quota)>,
+}
+
 /// Outcome of [`Volume::defragment`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DefragReport {
@@ -1341,6 +1354,25 @@ impl<D: BlockDevice> Volume<D> {
                 used_inodes,
             },
         )
+    }
+
+    /// The quotas recorded for every subvolume, the default included, whether or not it is
+    /// mounted. A subvolume with no quota and no owner quota is left out. Read only.
+    pub fn quota_report(&mut self) -> Result<Vec<SubvolumeQuotas>> {
+        let mut out = Vec::new();
+        for info in self.subvolumes()? {
+            let quota = quota::get(&mut self.store, info.id)?;
+            let owners = quota::owner_quotas(&mut self.store, info.id)?;
+            if quota.is_some() || !owners.is_empty() {
+                out.push(SubvolumeQuotas {
+                    subvolume: info.id,
+                    name: info.name,
+                    quota,
+                    owners,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// The owner quota of `owner` on the mounted subvolume, if it has one.

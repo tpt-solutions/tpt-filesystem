@@ -164,6 +164,25 @@ fn only_root_sets_and_clears_owner_quotas() {
 }
 
 #[test]
+fn the_report_lists_only_subvolumes_with_quotas() {
+    let mut vol = fresh();
+    vol.set_credentials(Credentials::root());
+    vol.set_quota(Some(100), None).unwrap();
+    vol.set_owner_quota(Owner::User(1000), Some(5), None)
+        .unwrap();
+    vol.copy_subvolume("bare", false).unwrap();
+    vol.commit().unwrap();
+
+    let rows = vol.quota_report().unwrap();
+    assert_eq!(rows.len(), 1, "only the default subvolume has quotas");
+    assert_eq!(rows[0].subvolume, 1);
+    assert_eq!(rows[0].name, "default");
+    assert_eq!(rows[0].quota.unwrap().limit_blocks, 100);
+    assert_eq!(rows[0].owners.len(), 1);
+    assert_eq!(rows[0].owners[0].0, Owner::User(1000));
+}
+
+#[test]
 fn deleting_a_subvolume_removes_its_owner_quotas() {
     let mut vol = fresh();
     vol.set_credentials(Credentials::root());
