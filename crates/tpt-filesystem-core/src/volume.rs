@@ -33,6 +33,9 @@ const PERMISSION_MASK: u32 = 0o7777;
 /// Free blocks a write keeps in reserve for its inode update (a few tree nodes).
 const WRITE_RESERVE: u64 = 16;
 
+/// Data checksum changes applied to the checksum tree together, during a write.
+const CHECKSUM_BATCH: usize = 64;
+
 /// Outcome of [`Volume::repair_from_snapshots`]. Each entry is `(inode, logical block)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepairReport {
@@ -361,6 +364,20 @@ impl<D: BlockDevice> Volume<D> {
             .ok_or(Error::FileTooLarge)?;
         let bs = self.block_size();
 
+        // Quotas cannot change during one write, so whether any applies is decided once. With
+        // none, the per-block quota work is skipped. The owner is the inode's owner.
+        let quotas = self.quotas_in_use()?;
+        let owner = quotas.then_some((node.uid, node.gid));
+
+        // The block after the previous file block is the placement hint, so that a run of
+        // writes stays one extent. Within this call, each block's placement is the next hint.
+        let first = offset / bs as u64;
+        let mut hint = match first.checked_sub(1) {
+            Some(prev) => extent::lookup(&mut self.store, self.subvolume, ino, prev)?
+                .map(|mapped| mapped.physical + 1),
+            None => None,
+        };
+
         // A failure after some bytes were written ends the write early, and the bytes
         // written so far are reported, as POSIX write(2) does for a short write.
         let mut written = 0usize;
@@ -372,14 +389,40 @@ impl<D: BlockDevice> Volume<D> {
             // Keep room for the inode update below, which may need new tree nodes. When room
             // runs low, checkpoint first to release superseded blocks, and stop short only if
             // that is not enough.
-            if self.store.allocator().free_blocks() < WRITE_RESERVE {
+            // A checksum change copies about four tree nodes when it is applied, so the reserve
+            // also covers the changes still pending.
+            let reserve = WRITE_RESERVE + 4 * self.store.pending_checksum_count() as u64;
+            if self.store.allocator().free_blocks() < reserve {
                 self.store.commit()?;
-                if written > 0 && self.store.allocator().free_blocks() < WRITE_RESERVE {
+                if written > 0 && self.store.allocator().free_blocks() < reserve {
                     break;
                 }
             }
-            match self.write_block(ino, index, in_block, &data[written..written + n]) {
-                Ok(new_blocks) => node.blocks += new_blocks,
+            // Pending checksum changes are applied in batches of CHECKSUM_BATCH, so one batch
+            // never needs more tree nodes than the reserve covers.
+            let flushed = if self.store.pending_checksum_count() >= CHECKSUM_BATCH {
+                self.store.flush_checksums()
+            } else {
+                Ok(())
+            };
+            if let Err(error) = flushed {
+                if written == 0 {
+                    return Err(error);
+                }
+                break;
+            }
+            match self.write_block(
+                ino,
+                index,
+                in_block,
+                &data[written..written + n],
+                hint,
+                owner,
+            ) {
+                Ok((new_blocks, physical)) => {
+                    node.blocks += new_blocks;
+                    hint = Some(physical + 1);
+                }
                 Err(_) if written > 0 => break,
                 Err(error) => return Err(error),
             }
@@ -397,7 +440,19 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Writes `bytes` at `in_block` within logical block `index` of file `ino`, copy-on-write,
     /// and returns how many new blocks it mapped (0 or 1).
-    fn write_block(&mut self, ino: u64, index: u64, in_block: usize, bytes: &[u8]) -> Result<u64> {
+    ///
+    /// `hint` is the physical block to prefer. `owner` is the file's (uid, gid) when a quota is
+    /// in use, and `None` otherwise. Returns how many new blocks were mapped (0 or 1) and the
+    /// physical block that now holds the data.
+    fn write_block(
+        &mut self,
+        ino: u64,
+        index: u64,
+        in_block: usize,
+        bytes: &[u8],
+        hint: Option<u64>,
+        owner: Option<(u32, u32)>,
+    ) -> Result<(u64, u64)> {
         let bs = self.block_size();
         let n = bytes.len();
         let current = extent::lookup(&mut self.store, self.subvolume, ino, index)?;
@@ -408,49 +463,52 @@ impl<D: BlockDevice> Volume<D> {
         block[in_block..in_block + n].copy_from_slice(bytes);
 
         // Only a new block uses quota. Overwriting a mapped block does not.
-        let owner = match current {
-            None => Some(self.owner_of(ino)?),
-            Some(_) => None,
+        let charged = match (current, owner) {
+            (None, Some(owner)) => Some(owner),
+            _ => None,
         };
-        if current.is_none() {
+        if current.is_none() && owner.is_some() {
             self.quota_check(1, 0)?;
         }
-        if let Some((uid, gid)) = owner {
+        if let Some((uid, gid)) = charged {
             self.owner_check(&Self::owners_of(uid, gid), 1, 0)?;
         }
-        // Prefer the block after the previous file block, so a run of writes stays one extent.
-        let hint = match index.checked_sub(1) {
-            Some(prev) => extent::lookup(&mut self.store, self.subvolume, ino, prev)?
-                .map(|mapped| mapped.physical + 1),
-            None => None,
-        };
         // Allocation, write and mapping are retried as one unit. A checkpoint releases blocks
         // that are allocated but not mapped, so a retry must allocate again, not reuse the
         // block the failed attempt took.
-        let previous = self.retry_on_full(|vol| {
+        let (previous, physical) = self.retry_on_full(|vol| {
             let physical = vol.store.alloc_data_block_near(hint)?;
             vol.store.write_data_block(physical, &block)?;
-            extent::set(
+            let previous = extent::set(
                 &mut vol.store,
                 vol.subvolume,
                 ino,
                 index,
                 Extent::single(physical),
-            )
+            )?;
+            Ok((previous, physical))
         })?;
         match previous {
             Some(previous) => {
                 self.retry_on_full(|vol| vol.store.free_data_block(previous.physical))?;
-                Ok(0)
+                Ok((0, physical))
             }
             None => {
-                self.quota_adjust(1, 0)?;
-                if let Some((uid, gid)) = owner {
+                if owner.is_some() {
+                    self.quota_adjust(1, 0)?;
+                }
+                if let Some((uid, gid)) = charged {
                     self.owner_adjust(&Self::owners_of(uid, gid), 1, 0)?;
                 }
-                Ok(1)
+                Ok((1, physical))
             }
         }
+    }
+
+    /// Whether any quota applies to the mounted subvolume: its own, or an owner's.
+    fn quotas_in_use(&mut self) -> Result<bool> {
+        Ok(quota::get(&mut self.store, self.subvolume)?.is_some()
+            || !quota::owner_quotas(&mut self.store, self.subvolume)?.is_empty())
     }
 
     /// Runs `op`, and if it reports no space, checkpoints once and runs it again. The checkpoint
@@ -1632,12 +1690,6 @@ impl<D: BlockDevice> Volume<D> {
     /// The owner quotas that apply to a file owned by `uid` and `gid`.
     fn owners_of(uid: u32, gid: u32) -> [Owner; 2] {
         [Owner::User(uid), Owner::Group(gid)]
-    }
-
-    /// The owner of inode `ino`, as (uid, gid).
-    fn owner_of(&mut self, ino: u64) -> Result<(u32, u32)> {
-        let node = inode::get(&mut self.store, self.subvolume, ino)?.ok_or(Error::NotFound)?;
-        Ok((node.uid, node.gid))
     }
 
     /// Fails with [`Error::QuotaExceeded`] if any of `owners` has an owner quota without room

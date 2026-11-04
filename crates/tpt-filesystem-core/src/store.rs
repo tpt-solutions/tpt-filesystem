@@ -83,6 +83,9 @@ pub struct BlockStore<D: BlockDevice> {
     read_only: bool,
     cache: BlockCache,
     extent_cache: extent::LookupCache,
+    /// Data checksum changes not yet applied to the checksum tree, by block: `Some` sets the
+    /// checksum, `None` removes it. Applied in one batch by [`BlockStore::flush_checksums`].
+    pending_checksums: alloc::collections::BTreeMap<u64, Option<Vec<u8>>>,
 }
 
 impl<D: BlockDevice> BlockStore<D> {
@@ -127,6 +130,7 @@ impl<D: BlockDevice> BlockStore<D> {
             read_only: false,
             cache: BlockCache::new(cache::DEFAULT_CAPACITY),
             extent_cache: extent::LookupCache::default(),
+            pending_checksums: Default::default(),
         };
 
         // Replay transactions built on the superblock we read. Older ones are already
@@ -247,6 +251,7 @@ impl<D: BlockDevice> BlockStore<D> {
     /// then flushes. If the log lacks room, this checkpoints instead. Does nothing when
     /// nothing has changed.
     pub fn sync(&mut self) -> Result<()> {
+        self.flush_checksums()?;
         if self.dirty.is_empty() && self.root_tree.root == self.synced_root {
             return Ok(());
         }
@@ -333,6 +338,7 @@ impl<D: BlockDevice> BlockStore<D> {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
+        self.flush_checksums()?;
         self.dev.flush()?;
         let old_root = self.sb.root_tree_ptr;
         let new_root = self.root_tree.root;
@@ -431,11 +437,40 @@ impl<D: BlockDevice> BlockStore<D> {
     /// tree refers to it. Call this after the extent that mapped the block has been replaced
     /// or removed.
     pub fn free_data_block(&mut self, ptr: u64) -> Result<()> {
-        let mut tree = self.get_tree(tree_id::CHECKSUM, 0)?;
-        if btree::delete(self, &mut tree, Key::from(ptr))? {
-            self.put_tree(tree_id::CHECKSUM, 0, &tree)?;
-        }
+        self.pending_checksums.insert(ptr, None);
         Ok(())
+    }
+
+    /// Applies the pending data checksum changes to the checksum tree, as one batch: a leaf is
+    /// rewritten once however many of its entries changed. Called before every checkpoint and
+    /// sync, and before the checksum tree is read as a whole.
+    pub fn flush_checksums(&mut self) -> Result<()> {
+        if self.pending_checksums.is_empty() {
+            return Ok(());
+        }
+        // The changes stay pending until the tree has them, so a failure part-way loses none.
+        let changes: Vec<(u64, Option<Vec<u8>>)> = self
+            .pending_checksums
+            .iter()
+            .map(|(ptr, change)| (*ptr, change.clone()))
+            .collect();
+        let mut tree = self.get_tree(tree_id::CHECKSUM, 0)?;
+        for (ptr, change) in changes {
+            match change {
+                Some(checksum) => btree::insert(self, &mut tree, Key::from(ptr), &checksum)?,
+                None => {
+                    btree::delete(self, &mut tree, Key::from(ptr))?;
+                }
+            }
+        }
+        self.put_tree(tree_id::CHECKSUM, 0, &tree)?;
+        self.pending_checksums.clear();
+        Ok(())
+    }
+
+    /// Number of data checksum changes waiting for [`BlockStore::flush_checksums`].
+    pub fn pending_checksum_count(&self) -> usize {
+        self.pending_checksums.len()
     }
 
     /// Checksum of a data block, truncated to the width stored in the checksum tree.
@@ -449,14 +484,18 @@ impl<D: BlockDevice> BlockStore<D> {
     }
 
     fn get_data_checksum(&mut self, ptr: u64) -> Result<Option<Vec<u8>>> {
-        let tree = self.get_tree(tree_id::CHECKSUM, 0)?;
-        btree::get(self, &tree, Key::from(ptr))
+        match self.pending_checksums.get(&ptr) {
+            Some(change) => Ok(change.clone()),
+            None => {
+                let tree = self.get_tree(tree_id::CHECKSUM, 0)?;
+                btree::get(self, &tree, Key::from(ptr))
+            }
+        }
     }
 
     fn put_data_checksum(&mut self, ptr: u64, checksum: &[u8]) -> Result<()> {
-        let mut tree = self.get_tree(tree_id::CHECKSUM, 0)?;
-        btree::insert(self, &mut tree, Key::from(ptr), checksum)?;
-        self.put_tree(tree_id::CHECKSUM, 0, &tree)
+        self.pending_checksums.insert(ptr, Some(checksum.to_vec()));
+        Ok(())
     }
 
     /// Flushes the device, making previously written data durable.
@@ -740,7 +779,9 @@ mod tests {
         let before = store.cache_stats();
         assert_eq!(store.read_data_block(ptr).unwrap(), [7u8; 512]);
         assert_eq!(store.read_data_block(ptr).unwrap(), [7u8; 512]);
-        assert!(store.cache_stats().hits >= before.hits + 2);
+        // The second read's block is cached. Its checksum comes from the pending map, not the
+        // tree, so the tree's nodes are not read at all.
+        assert!(store.cache_stats().hits > before.hits);
 
         store.write_data_block(ptr, &[8u8; 512]).unwrap();
         assert_eq!(

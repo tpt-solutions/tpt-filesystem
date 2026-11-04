@@ -320,6 +320,8 @@ impl FreeRuns {
 
 /// Checks the whole filesystem. Reads only.
 pub fn check<D: BlockDevice>(store: &mut BlockStore<D>) -> Result<FsckReport> {
+    // The checks read the checksum tree whole, so pending changes must be in it first.
+    store.flush_checksums()?;
     let mut report = FsckReport {
         scrub: scrub::scrub(store),
         ..FsckReport::default()
