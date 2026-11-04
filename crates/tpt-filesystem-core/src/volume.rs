@@ -1577,6 +1577,11 @@ impl<D: BlockDevice> Volume<D> {
         Ok(())
     }
 
+    /// Lookup counts of the block read cache since the image was mounted.
+    pub fn cache_stats(&self) -> crate::cache::CacheStats {
+        self.store.cache_stats()
+    }
+
     /// Hits and misses of the extent lookup cache since the image was mounted.
     pub fn extent_cache_stats(&self) -> (u64, u64) {
         self.store.extent_cache_stats()

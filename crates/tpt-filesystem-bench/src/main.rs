@@ -134,7 +134,23 @@ fn run(path: &Path, scale: &Scale) -> Result<(), String> {
         Ok(())
     })?;
     report_ops("small-file read", scale.small_files, reread);
+
+    let blocks = vol.cache_stats();
+    report_hits("block read cache", blocks.hits, blocks.misses);
+    let (hits, misses) = vol.extent_cache_stats();
+    report_hits("extent lookup cache", hits, misses);
     Ok(())
+}
+
+/// Prints the hits, misses and hit rate of a cache.
+fn report_hits(label: &str, hits: u64, misses: u64) {
+    let lookups = hits + misses;
+    let rate = if lookups == 0 {
+        0.0
+    } else {
+        hits as f64 * 100.0 / lookups as f64
+    };
+    println!("{label:>20}: {hits} hits, {misses} misses, {rate:.1}% hit rate");
 }
 
 /// Runs `f` and returns how long it took, or its error.
