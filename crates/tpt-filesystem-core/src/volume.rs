@@ -163,11 +163,11 @@ impl<D: BlockDevice> Volume<D> {
         let mut node = self.existing(ino)?;
         if self.cred.uid != 0 {
             if self.cred.uid != node.uid {
-                return Err(Error::PermissionDenied);
+                return Err(Error::NotPermitted);
             }
             let restricted = FLAG_IMMUTABLE | FLAG_APPEND_ONLY;
             if node.flags & restricted != 0 || (node.flags ^ flags) & restricted != 0 {
-                return Err(Error::PermissionDenied);
+                return Err(Error::NotPermitted);
             }
         }
         node.flags = flags;
@@ -347,7 +347,7 @@ impl<D: BlockDevice> Volume<D> {
         self.check(&node, permissions::WRITE)?;
         // An append-only file takes data only at its end or past it.
         if node.flags & FLAG_APPEND_ONLY != 0 && offset < node.size {
-            return Err(Error::PermissionDenied);
+            return Err(Error::NotPermitted);
         }
         offset
             .checked_add(data.len() as u64)
@@ -610,7 +610,7 @@ impl<D: BlockDevice> Volume<D> {
         let mut node = self.require_file(ino)?;
         self.check(&node, permissions::WRITE)?;
         if node.flags & FLAG_APPEND_ONLY != 0 {
-            return Err(Error::PermissionDenied);
+            return Err(Error::NotPermitted);
         }
         let bs = self.block_size() as u64;
         if size < node.size {
@@ -1648,7 +1648,7 @@ impl<D: BlockDevice> Volume<D> {
     /// Refuses a change to an immutable inode, for any caller.
     fn ensure_mutable(node: &Inode) -> Result<()> {
         if node.flags & FLAG_IMMUTABLE != 0 {
-            Err(Error::PermissionDenied)
+            Err(Error::NotPermitted)
         } else {
             Ok(())
         }
@@ -1657,7 +1657,7 @@ impl<D: BlockDevice> Volume<D> {
     /// Refuses removing or renaming an immutable or append-only inode.
     fn ensure_unlinkable(node: &Inode) -> Result<()> {
         if node.flags & (FLAG_IMMUTABLE | FLAG_APPEND_ONLY) != 0 {
-            Err(Error::PermissionDenied)
+            Err(Error::NotPermitted)
         } else {
             Ok(())
         }
@@ -1701,7 +1701,7 @@ impl<D: BlockDevice> Volume<D> {
     fn check(&mut self, node: &Inode, want: u32) -> Result<()> {
         // An immutable inode refuses every write, including a directory's entries.
         if want & permissions::WRITE != 0 && node.flags & FLAG_IMMUTABLE != 0 {
-            return Err(Error::PermissionDenied);
+            return Err(Error::NotPermitted);
         }
         let granted = match xattr::get(
             &mut self.store,

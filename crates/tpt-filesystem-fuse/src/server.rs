@@ -569,7 +569,11 @@ mod tests {
         // An immutable file refuses a write, even from root.
         let write = write_body(0, b"x");
         let (err, _) = call(&mut s, request(op::WRITE, file, ROOT_CALLER, &write));
-        assert_eq!(err, -errno::EACCES, "replies carry negated errno values");
+        assert_eq!(
+            err,
+            -errno::EPERM,
+            "immutable files give EPERM, as on Linux"
+        );
 
         // Clearing the flag lets the write through again.
         assert_eq!(set(&mut s, 8, 0).0, 0);

@@ -37,7 +37,7 @@ fn fresh() -> Volume<MemDevice> {
 
 /// The error every refused change returns, built fresh for each comparison.
 fn denied<T>() -> Result<T, Error> {
-    Err(Error::PermissionDenied)
+    Err(Error::NotPermitted)
 }
 
 fn lookup(vol: &mut Volume<MemDevice>, name: &str) -> u64 {
@@ -84,11 +84,11 @@ fn immutable_directory_refuses_new_entries() {
 
     assert_eq!(
         vol.create(dir, "x", FileType::Regular, 0o644, NOW + 2),
-        Err(Error::PermissionDenied)
+        Err(Error::NotPermitted)
     );
     assert_eq!(
         vol.symlink(dir, "s", "f", NOW + 2),
-        Err(Error::PermissionDenied)
+        Err(Error::NotPermitted)
     );
 
     vol.set_flags(dir, 0, NOW + 3).unwrap();
@@ -103,15 +103,15 @@ fn append_only_takes_data_at_the_end_and_nothing_else() {
     vol.set_flags(f, FLAG_APPEND_ONLY, NOW + 1).unwrap();
 
     assert_eq!(vol.write(f, 5, b" world", NOW + 2).unwrap(), 6);
-    assert_eq!(vol.write(f, 0, b"X", NOW + 2), Err(Error::PermissionDenied));
-    assert_eq!(vol.truncate(f, 0, NOW + 2), Err(Error::PermissionDenied));
+    assert_eq!(vol.write(f, 0, b"X", NOW + 2), Err(Error::NotPermitted));
+    assert_eq!(vol.truncate(f, 0, NOW + 2), Err(Error::NotPermitted));
     assert_eq!(
         vol.unlink(ROOT_INODE, "f", NOW + 2),
-        Err(Error::PermissionDenied)
+        Err(Error::NotPermitted)
     );
     assert_eq!(
         vol.rename(ROOT_INODE, "f", ROOT_INODE, "h", NOW + 2),
-        Err(Error::PermissionDenied)
+        Err(Error::NotPermitted)
     );
     assert_eq!(vol.read(f, 0, 11).unwrap(), b"hello world");
 }
@@ -125,7 +125,7 @@ fn owner_cannot_set_or_clear_protected_flags_but_can_set_no_dump() {
     vol.set_credentials(Credentials::new(1000, 1000));
     assert_eq!(
         vol.set_flags(f, FLAG_IMMUTABLE, NOW + 2),
-        Err(Error::PermissionDenied)
+        Err(Error::NotPermitted)
     );
     vol.set_flags(f, FLAG_NODUMP, NOW + 2).unwrap();
     assert_eq!(vol.getattr(f).unwrap().unwrap().flags, FLAG_NODUMP);
@@ -134,12 +134,12 @@ fn owner_cannot_set_or_clear_protected_flags_but_can_set_no_dump() {
     vol.set_flags(f, FLAG_APPEND_ONLY, NOW + 3).unwrap();
 
     vol.set_credentials(Credentials::new(1000, 1000));
-    assert_eq!(vol.set_flags(f, 0, NOW + 4), Err(Error::PermissionDenied));
+    assert_eq!(vol.set_flags(f, 0, NOW + 4), Err(Error::NotPermitted));
 
     vol.set_credentials(Credentials::new(2000, 2000));
     assert_eq!(
         vol.set_flags(f, FLAG_NODUMP, NOW + 4),
-        Err(Error::PermissionDenied)
+        Err(Error::NotPermitted)
     );
 }
 

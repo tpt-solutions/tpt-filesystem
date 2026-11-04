@@ -50,6 +50,7 @@ pub fn of(error: Error) -> i32 {
     match error {
         Error::NotFound => ENOENT,
         Error::PermissionDenied => EACCES,
+        Error::NotPermitted => EPERM,
         Error::AlreadyExists => EEXIST,
         Error::NotADirectory => ENOTDIR,
         Error::IsADirectory => EISDIR,
@@ -75,6 +76,7 @@ mod tests {
     fn user_errors_map_to_their_posix_codes() {
         assert_eq!(of(Error::NotFound), ENOENT);
         assert_eq!(of(Error::PermissionDenied), EACCES);
+        assert_eq!(of(Error::NotPermitted), EPERM);
         assert_eq!(of(Error::DirectoryNotEmpty), ENOTEMPTY);
         assert_eq!(of(Error::NoSpace), ENOSPC);
     }
