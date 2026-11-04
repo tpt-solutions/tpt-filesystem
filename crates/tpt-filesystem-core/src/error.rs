@@ -65,6 +65,9 @@ pub enum Error {
     InvalidArgument,
     /// The operation is not implemented yet, such as truncating a file.
     Unsupported,
+    /// A send stream is malformed, does not match its base, or does not produce the
+    /// digest it names.
+    InvalidStream,
     /// The subvolume is read-only, such as a snapshot.
     ReadOnly,
     /// The subvolume's quota has no room for the blocks or inodes asked for.
@@ -106,6 +109,7 @@ impl fmt::Display for Error {
             Error::NotASymlink => write!(f, "not a symbolic link"),
             Error::InvalidArgument => write!(f, "invalid argument"),
             Error::Unsupported => write!(f, "operation not supported yet"),
+            Error::InvalidStream => write!(f, "invalid or mismatched send stream"),
             Error::ReadOnly => write!(f, "read-only subvolume"),
             Error::QuotaExceeded => write!(f, "quota exceeded"),
         }

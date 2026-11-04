@@ -33,6 +33,8 @@ pub mod permissions;
 pub mod quota;
 pub mod refcount;
 pub mod scrub;
+#[cfg(all(feature = "std", feature = "sha256"))]
+pub mod send;
 #[cfg(feature = "std")]
 pub mod shared;
 pub mod store;

@@ -14,7 +14,10 @@ use crate::btree::{self, Key, Tree, max_value_len};
 use crate::directory::{self, DirEntry};
 use crate::error::{Error, Result};
 use crate::extent::{self, Extent};
-use crate::inode::{self, FileType, HEADER_LEN, Inode, ROOT_INODE, S_IFDIR, S_IFLNK, S_IFMT};
+use crate::inode::{
+    self, FLAG_APPEND_ONLY, FLAG_IMMUTABLE, FileType, HEADER_LEN, Inode, KNOWN_FLAGS, ROOT_INODE,
+    S_IFDIR, S_IFLNK, S_IFMT,
+};
 use crate::permissions::{self, Credentials};
 use crate::quota::{self, Quota};
 use crate::store::{BlockStore, tree_id};
@@ -74,6 +77,7 @@ impl<D: BlockDevice> Volume<D> {
     /// Changes the permission bits of `ino`. Only its owner or root may do this.
     pub fn set_mode(&mut self, ino: u64, permissions: u32, now: u64) -> Result<()> {
         let mut node = self.existing(ino)?;
+        Self::ensure_mutable(&node)?;
         if self.cred.uid != 0 && self.cred.uid != node.uid {
             return Err(Error::PermissionDenied);
         }
@@ -99,8 +103,32 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::PermissionDenied);
         }
         let mut node = self.existing(ino)?;
+        Self::ensure_mutable(&node)?;
         node.uid = uid;
         node.gid = gid;
+        node.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &node)
+    }
+
+    /// Sets the attribute flags of `ino`: `FLAG_IMMUTABLE`, `FLAG_APPEND_ONLY` and
+    /// `FLAG_NODUMP` (see the `inode` module). Setting or clearing immutable or append-only needs root, and so does
+    /// changing an inode that is already immutable or append-only. The owner may change the
+    /// no-dump flag. Unknown bits are refused.
+    pub fn set_flags(&mut self, ino: u64, flags: u32, now: u64) -> Result<()> {
+        if flags & !KNOWN_FLAGS != 0 {
+            return Err(Error::InvalidArgument);
+        }
+        let mut node = self.existing(ino)?;
+        if self.cred.uid != 0 {
+            if self.cred.uid != node.uid {
+                return Err(Error::PermissionDenied);
+            }
+            let restricted = FLAG_IMMUTABLE | FLAG_APPEND_ONLY;
+            if node.flags & restricted != 0 || (node.flags ^ flags) & restricted != 0 {
+                return Err(Error::PermissionDenied);
+            }
+        }
+        node.flags = flags;
         node.ctime = now;
         inode::put(&mut self.store, self.subvolume, &node)
     }
@@ -120,6 +148,7 @@ impl<D: BlockDevice> Volume<D> {
         if self.cred.uid != 0 && self.cred.uid != node.uid {
             return Err(Error::PermissionDenied);
         }
+        Self::ensure_mutable(&node)?;
         if let Some(atime) = atime {
             node.atime = atime;
         }
@@ -225,6 +254,8 @@ impl<D: BlockDevice> Volume<D> {
         if entry.file_type == FileType::Directory {
             return Err(Error::IsADirectory);
         }
+        let victim = self.existing(entry.inode)?;
+        Self::ensure_unlinkable(&victim)?;
         directory::remove(&mut self.store, self.subvolume, parent, name)?;
 
         let mut target =
@@ -250,6 +281,8 @@ impl<D: BlockDevice> Volume<D> {
         if entry.file_type != FileType::Directory {
             return Err(Error::NotADirectory);
         }
+        let victim = self.existing(entry.inode)?;
+        Self::ensure_unlinkable(&victim)?;
         if !directory::list(&mut self.store, self.subvolume, entry.inode)?.is_empty() {
             return Err(Error::DirectoryNotEmpty);
         }
@@ -270,6 +303,10 @@ impl<D: BlockDevice> Volume<D> {
     pub fn write(&mut self, ino: u64, offset: u64, data: &[u8], now: u64) -> Result<usize> {
         let mut node = self.require_file(ino)?;
         self.check(&node, permissions::WRITE)?;
+        // An append-only file takes data only at its end or past it.
+        if node.flags & FLAG_APPEND_ONLY != 0 && offset < node.size {
+            return Err(Error::PermissionDenied);
+        }
         offset
             .checked_add(data.len() as u64)
             .ok_or(Error::FileTooLarge)?;
@@ -442,6 +479,9 @@ impl<D: BlockDevice> Volume<D> {
     pub fn truncate(&mut self, ino: u64, size: u64, now: u64) -> Result<()> {
         let mut node = self.require_file(ino)?;
         self.check(&node, permissions::WRITE)?;
+        if node.flags & FLAG_APPEND_ONLY != 0 {
+            return Err(Error::PermissionDenied);
+        }
         let bs = self.block_size() as u64;
         if size < node.size {
             let first_dead = size.div_ceil(bs);
@@ -565,6 +605,7 @@ impl<D: BlockDevice> Volume<D> {
         if node.is_dir() {
             return Err(Error::IsADirectory);
         }
+        Self::ensure_mutable(&node)?;
         if directory::lookup(&mut self.store, self.subvolume, parent, name)?.is_some() {
             return Err(Error::AlreadyExists);
         }
@@ -840,11 +881,13 @@ impl<D: BlockDevice> Volume<D> {
         if moved_node.is_dir() && self.is_within(moved.inode, dst_dir)? {
             return Err(Error::InvalidArgument);
         }
+        Self::ensure_unlinkable(&moved_node)?;
 
         let replaced = match existing {
             None => None,
             Some(target) => {
                 let node = self.existing(target.inode)?;
+                Self::ensure_unlinkable(&node)?;
                 match (moved_node.is_dir(), node.is_dir()) {
                     (true, false) => return Err(Error::NotADirectory),
                     (false, true) => return Err(Error::IsADirectory),
@@ -989,18 +1032,7 @@ impl<D: BlockDevice> Volume<D> {
     /// read-only for a snapshot, and writable when `read_only` is false (a read-write
     /// snapshot). Copying works as described for [`Volume::snapshot`].
     pub fn copy_subvolume(&mut self, name: &str, read_only: bool) -> Result<u64> {
-        if name.is_empty() || name.len() > 255 || name.bytes().any(|b| b == 0) {
-            return Err(Error::InvalidName);
-        }
-        let existing = subvolume::list(&mut self.store)?;
-        if existing.iter().any(|s| s.name == name) {
-            return Err(Error::AlreadyExists);
-        }
-        let id = existing
-            .iter()
-            .map(|s| s.id)
-            .fold(subvolume::DEFAULT_ID, u64::max)
-            + 1;
+        let id = self.new_subvolume_id(name)?;
         let source = self.subvolume;
 
         // The inode, directory, and xattr trees are copied item for item. Their keys are
@@ -1048,6 +1080,55 @@ impl<D: BlockDevice> Volume<D> {
             },
         )?;
         Ok(id)
+    }
+
+    /// Checks that `name` can name a new subvolume, and returns an unused id for it.
+    fn new_subvolume_id(&mut self, name: &str) -> Result<u64> {
+        if name.is_empty() || name.len() > 255 || name.bytes().any(|b| b == 0) {
+            return Err(Error::InvalidName);
+        }
+        let existing = subvolume::list(&mut self.store)?;
+        if existing.iter().any(|s| s.name == name) {
+            return Err(Error::AlreadyExists);
+        }
+        Ok(existing
+            .iter()
+            .map(|s| s.id)
+            .fold(subvolume::DEFAULT_ID, u64::max)
+            + 1)
+    }
+
+    /// Creates an empty writable subvolume named `name`, with a root directory, and returns
+    /// its id. The subvolume is not mounted by this call.
+    pub fn create_empty_subvolume(&mut self, name: &str, now: u64) -> Result<u64> {
+        let id = self.new_subvolume_id(name)?;
+        subvolume::create(
+            &mut self.store,
+            &SubvolumeInfo {
+                id,
+                name: String::from(name),
+                read_only: false,
+            },
+        )?;
+        let previous = core::mem::replace(&mut self.subvolume, id);
+        let created = self.create_root(now);
+        self.subvolume = previous;
+        created?;
+        Ok(id)
+    }
+
+    /// Makes a new writable subvolume `name` that starts as a copy of subvolume `source`,
+    /// including a snapshot, which is read-only. Returns the device and the new id. Used by
+    /// receive, which needs a writable base to apply changes to.
+    pub fn copy_subvolume_writable(dev: D, source: u64, name: &str) -> Result<(D, u64)> {
+        let mut vol = Volume {
+            store: BlockStore::open(dev)?,
+            subvolume: source,
+            cred: Credentials::root(),
+        };
+        let id = vol.copy_subvolume(name, false)?;
+        vol.commit()?;
+        Ok((vol.into_device(), id))
     }
 
     /// Deletes subvolume `id`, which may be a snapshot or a writable copy. The default
@@ -1282,10 +1363,29 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Only the owner or root may change an inode's metadata.
     fn check_owner(&self, node: &Inode) -> Result<()> {
+        Self::ensure_mutable(node)?;
         if self.cred.uid == 0 || self.cred.uid == node.uid {
             Ok(())
         } else {
             Err(Error::PermissionDenied)
+        }
+    }
+
+    /// Refuses a change to an immutable inode, for any caller.
+    fn ensure_mutable(node: &Inode) -> Result<()> {
+        if node.flags & FLAG_IMMUTABLE != 0 {
+            Err(Error::PermissionDenied)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Refuses removing or renaming an immutable or append-only inode.
+    fn ensure_unlinkable(node: &Inode) -> Result<()> {
+        if node.flags & (FLAG_IMMUTABLE | FLAG_APPEND_ONLY) != 0 {
+            Err(Error::PermissionDenied)
+        } else {
+            Ok(())
         }
     }
 
@@ -1325,6 +1425,10 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Checks `want` for `node` against its ACL if it has one, and its mode bits otherwise.
     fn check(&mut self, node: &Inode, want: u32) -> Result<()> {
+        // An immutable inode refuses every write, including a directory's entries.
+        if want & permissions::WRITE != 0 && node.flags & FLAG_IMMUTABLE != 0 {
+            return Err(Error::PermissionDenied);
+        }
         let granted = match xattr::get(
             &mut self.store,
             self.subvolume,

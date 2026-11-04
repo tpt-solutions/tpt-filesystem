@@ -19,6 +19,17 @@ pub const ROOT_INODE: u64 = 2;
 /// First inode number handed out to new files (0 invalid, 1 reserved, 2 root).
 pub const FIRST_USER_INODE: u64 = 3;
 
+/// File attribute: the inode cannot be changed, linked, renamed, or removed. Values match
+/// Linux `FS_IMMUTABLE_FL`, so a future FUSE flags ioctl can pass them through.
+pub const FLAG_IMMUTABLE: u32 = 0x10;
+/// File attribute: data can only be appended, and the inode cannot be removed or renamed.
+/// Matches Linux `FS_APPEND_FL`.
+pub const FLAG_APPEND_ONLY: u32 = 0x20;
+/// File attribute: backup tools skip the inode. Matches Linux `FS_NODUMP_FL`.
+pub const FLAG_NODUMP: u32 = 0x40;
+/// Every attribute flag this build knows. Other bits are refused.
+pub const KNOWN_FLAGS: u32 = FLAG_IMMUTABLE | FLAG_APPEND_ONLY | FLAG_NODUMP;
+
 const COUNTER_KEY: Key = 0;
 /// Length of the fixed inode header. Inline data follows it.
 pub const HEADER_LEN: usize = 128;
