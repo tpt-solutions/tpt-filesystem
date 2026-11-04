@@ -97,7 +97,7 @@ Decided in SPEC.md Appendix B (decision notes below). Decisions were made on the
 - [x] setattr stores access and modification times (`utimensat`, `Volume::set_times`, owner or root only; FUSE tests cover explicit times and nanoseconds)
 - [ ] Mount options, unmount handling, `fsync` → intent log
 - [~] POSIX conformance suite (pjdfstest / fstest) on Linux — `scripts/posix-checks.sh` runs 27 in-repo checks on a live mount (rename and unlink edge cases, link counts, O_APPEND and O_EXCL, zero-filled extension, ownership and mode checks as an unprivileged user, umask, ELOOP, mknod and fifos), and all 27 pass on Linux 6.18. The checks found two bugs, both fixed: the mount was refused to other users (now `allow_other`, so the driver's permission checks apply), and an unlinked open file lost its data (now held until release; `tests/orphans.rs`). **Not done:** the external pjdfstest and fstest suites, which need their source fetched and built (not run here)
-- [ ] Real-workload testing (build a kernel, git, database, VM images)
+- [~] Real-workload testing (build a kernel, git, database, VM images) — `scripts/fuse-git.sh` clones this repository into a mount, reads its 55-commit history, commits, runs `gc`, and checks with `git fsck`; the image passes fsck after. Passes on Linux 6.18. **Not done:** a kernel build, a database with fsync-heavy load, and VM images
 - [~] Tests: `tests/concurrent.rs` — `SharedVolume` (in `shared.rs`) serializes operations from several threads; a threaded test creates, writes, reads and removes files and checks the result. **Not done:** actual parallelism (the store has one writer)
 - [ ] Fine-grained per-node locking + lock hierarchy
 - [ ] Deadlock prevention (ordering, timeouts, detection)
