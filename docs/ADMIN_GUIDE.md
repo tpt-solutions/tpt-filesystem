@@ -5,7 +5,7 @@ tools' flags, see the [user guide](USER_GUIDE.md). For how the code is laid out,
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
 Status: **pre-release.** The on-disk format is not frozen for users, and the Linux mount has
-not been run on a real kernel. Keep a backup of anything you cannot lose.
+run on one kernel only (6.18, under WSL2). Keep a backup of anything you cannot lose.
 
 ## Routine checks
 
@@ -152,4 +152,5 @@ Two methods work today.
 - Single-writer: the store has one writer at a time, so concurrency does not add throughput.
 - Torn writes inside one block are not modelled by the crash tests. Checksums detect them,
   but do not repair them without a snapshot or backup.
-- The Linux FUSE mount is untested on a real kernel. Run it on a scratch image first.
+- The Linux FUSE mount has run on one kernel only (6.18, under WSL2). On any other host, run
+  `scripts/fuse-smoke.sh` on a scratch image first.

@@ -8,10 +8,10 @@ tpt-filesystem-fuse \- mount a tpt-filesystem image through FUSE
 Mounts the default subvolume of \fIIMAGE\fR at \fIMOUNTPOINT\fR. The driver speaks the kernel
 FUSE protocol (ABI 7.31) directly. Mounting needs Linux with \fI/dev/fuse\fR and root.
 .PP
-The mount has not yet been run on a Linux kernel. Run it on a scratch image first.
+The mount has run on one Linux kernel only (6.18, under WSL2). On any other host, run
+\fIscripts/fuse-smoke.sh\fR on a scratch image first.
 .PP
-The attribute flags can be read and set with \fIlsattr\fR and \fIchattr\fR. Those ioctls are not yet
-verified on a Linux kernel.
+The attribute flags can be read and set with \fIlsattr\fR and \fIchattr\fR, as checked on Linux 6.18.
 .PP
 Not supported: \fI..\fR in directory listings (it names the directory itself), inline data for
 small files, and per-subvolume mounts.

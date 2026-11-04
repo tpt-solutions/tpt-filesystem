@@ -3,8 +3,8 @@
 This guide covers the command-line tools in this repository and what they can and cannot do
 today. The design is in [SPEC.md](../SPEC.md). Open items are in [TODO.md](../TODO.md).
 
-Status: **pre-release.** The on-disk format is not yet frozen for users, and the kernel
-mount has not been run on a Linux host. Do not store data you cannot lose.
+Status: **pre-release.** The on-disk format is not yet frozen for users. The FUSE mount has run
+on one Linux kernel only (6.18, under WSL2). Do not store data you cannot lose.
 
 ## Tools
 
@@ -90,8 +90,9 @@ sudo tpt-filesystem-fuse disk.img /mnt/tpt
 ```
 
 The mount needs root and `/dev/fuse`. The driver speaks the kernel FUSE protocol (ABI 7.31)
-directly. It has been tested on Windows against an in-memory volume, but the mount has not
-yet been run on a Linux kernel. Expect rough edges.
+directly. It is tested on Windows against an in-memory volume, and it has mounted on Linux
+6.18 (WSL2). `scripts/fuse-smoke.sh` runs the checks against a scratch image: run it on any
+other host before you rely on the mount. Expect rough edges.
 
 Supported: create, read, write, truncate, mkdir, rmdir, unlink, rename, hard and symbolic
 links, chmod, chown, timestamps set with `utimensat`, extended attributes, POSIX ACLs, and
@@ -156,6 +157,6 @@ block.
 - Subvolume quotas are per subvolume. User and group quotas (`tpt-fs quota owner`) are per
   subvolume too. Fsck checks their counters.
 - File attribute flags (immutable, append-only, no-dump) work through the library, through
-  the FUSE flags ioctls (`lsattr` and `chattr` on a mount, not yet run on a Linux kernel), and
+  the FUSE flags ioctls (`lsattr` and `chattr` on a mount, checked on Linux 6.18), and
   through `tpt-fs IMAGE attr show|set INODE`, which takes an inode number.
 - Writes are serialized (`SharedVolume`), not parallel.
