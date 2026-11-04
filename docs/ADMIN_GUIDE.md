@@ -43,7 +43,12 @@ mountable, but the change that failed is not on disk. Do this:
    with the library call `Volume::repair_from_snapshots`. The CLI does not do this yet.
 5. Only then run `tpt-filesystem-fsck --repair`. It fixes dangling entries, orphans, counts
    and stale checksums. It does not rebuild trees or the free-space map, and it reports but
-   does not fix corrupt inodes or extents.
+   does not fix corrupt inodes or extents. Add `--log FILE` to append a dated line for each
+   repair and a summary line for the pass, so the change can be audited later:
+
+   ```bash
+   tpt-filesystem-fsck --repair --log /var/log/tpt-repairs.log disk.img
+   ```
 
 If fsck reports corrupt inodes, extents, or metadata, restore from your backup. Do not use
 `--repair` to paper over them.
