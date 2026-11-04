@@ -39,8 +39,9 @@ mountable, but the change that failed is not on disk. Do this:
 1. Stop using the image. Do not retry writes against a failing device.
 2. Copy the image file to another device if the disk is still readable.
 3. Run `tpt-filesystem-scrub` and then `tpt-filesystem-fsck` (read-only).
-4. If damaged data blocks are listed and a snapshot exists, repair them from the snapshot
-   with the library call `Volume::repair_from_snapshots`. The CLI does not do this yet.
+4. If damaged data blocks are listed and a snapshot exists, run `tpt-fs IMAGE repair-data`.
+   It rewrites each damaged block from the first snapshot copy that verifies. It exits 1 and
+   names each block that no snapshot can repair. Metadata damage is not repaired this way.
 5. Only then run `tpt-filesystem-fsck --repair`. It fixes dangling entries, orphans, counts
    and stale checksums. It does not rebuild trees or the free-space map, and it reports but
    does not fix corrupt inodes or extents. Add `--log FILE` to append a dated line for each

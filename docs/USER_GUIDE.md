@@ -69,8 +69,8 @@ Both exit 0 when clean, 2 when they find damage, and 1 when the image cannot be 
 With `--repair`, `fsck` fixes what it can without guessing: it removes dangling entries,
 links orphans into `lost+found` as `inode-<n>`, corrects link and block counts and quota
 counters, and removes stale checksums. It reports, and does not fix, corrupt inodes or
-extents, missing checksums, and damaged data. Damaged data is repaired from a snapshot by the
-library (`Volume::repair_from_snapshots`).
+extents, missing checksums, and damaged data. Damaged data is repaired from a snapshot with
+`tpt-fs IMAGE repair-data`, which uses `Volume::repair_from_snapshots`.
 
 ```bash
 tpt-filesystem-fsck --repair disk.img
