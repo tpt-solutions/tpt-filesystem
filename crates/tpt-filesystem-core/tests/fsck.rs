@@ -167,3 +167,33 @@ fn a_checksum_for_an_unmapped_block_is_stale() {
     store.commit().unwrap();
     assert!(check(store.into_device()).contains(&Problem::StaleChecksum { block: free }));
 }
+
+/// Overwrites one superblock copy with garbage, as a failed write or a bad sector would.
+fn damage_superblock_copy(mut dev: MemDevice, slot: u64) -> MemDevice {
+    use tpt_filesystem_core::block::BlockDevice;
+    dev.write_at(slot * 4096, &[0xA5; 4096]).unwrap();
+    dev
+}
+
+#[test]
+fn a_damaged_superblock_copy_is_reported() {
+    let dev = damage_superblock_copy(populated(), 1);
+    assert_eq!(check(dev), vec![Problem::SuperblockCopyDamaged { slot: 1 }]);
+}
+
+#[test]
+fn a_damaged_superblock_copy_is_rewritten_by_repair() {
+    let dev = damage_superblock_copy(populated(), 0);
+    let mut vol = Volume::open(dev).unwrap();
+    let summary = vol.fsck_repair(0).unwrap();
+    assert_eq!(
+        summary.fixed,
+        vec![Problem::SuperblockCopyDamaged { slot: 0 }]
+    );
+    assert!(summary.remaining.is_empty());
+    // Both copies decode again, so the image is clean on a fresh check.
+    let mut dev = vol.into_device();
+    let copies = tpt_filesystem_core::superblock::copy_status(&mut dev).unwrap();
+    assert_eq!(copies, [true, true]);
+    assert!(check(dev).is_empty());
+}

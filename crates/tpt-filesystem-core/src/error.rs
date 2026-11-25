@@ -96,13 +96,13 @@ impl fmt::Display for Error {
             Error::ValueTooLarge => write!(f, "value too large for a B-tree leaf"),
             Error::CorruptNode => write!(f, "corrupt tree node"),
             Error::InvalidPointer => write!(f, "block pointer outside the data area"),
-            Error::NoSpace => write!(f, "no free space"),
+            Error::NoSpace => write!(f, "no free space left on the device"),
             Error::InvalidFree => write!(f, "invalid free of unallocated blocks"),
             Error::DeviceTooSmall => write!(f, "device too small for a filesystem"),
             Error::LogTooSmall => write!(f, "intent log is smaller than the minimum"),
             Error::LogFull => write!(f, "intent log is full"),
             Error::InvalidName => write!(f, "invalid file name"),
-            Error::AlreadyExists => write!(f, "file exists"),
+            Error::AlreadyExists => write!(f, "an entry with that name already exists"),
             Error::NotFound => write!(f, "no such file or directory"),
             Error::NotADirectory => write!(f, "not a directory"),
             Error::IsADirectory => write!(f, "is a directory"),
@@ -115,7 +115,7 @@ impl fmt::Display for Error {
             Error::Unsupported => write!(f, "operation not supported yet"),
             Error::InvalidStream => write!(f, "invalid or mismatched send stream"),
             Error::ReadOnly => write!(f, "read-only subvolume"),
-            Error::QuotaExceeded => write!(f, "quota exceeded"),
+            Error::QuotaExceeded => write!(f, "quota exceeded: no room for these blocks or inodes"),
         }
     }
 }

@@ -110,6 +110,7 @@ impl<D: BlockDevice> BlockStore<D> {
         )?;
         let root_tree = Tree::from_root(sb.root_tree_ptr, ROOT_TREE_TYPE);
         let synced_root = sb.root_tree_ptr;
+        let cache_blocks = cache::default_capacity(sb.block_size as usize);
         let mut store = Self {
             dev,
             sb,
@@ -121,7 +122,7 @@ impl<D: BlockDevice> BlockStore<D> {
             log,
             data_start,
             read_only: false,
-            cache: BlockCache::new(cache::DEFAULT_CAPACITY),
+            cache: BlockCache::new(cache_blocks),
             extent_cache: extent::LookupCache::default(),
         };
 
@@ -205,6 +206,11 @@ impl<D: BlockDevice> BlockStore<D> {
     /// Consumes the store and returns the device, for example to reopen it.
     pub fn into_device(self) -> D {
         self.dev
+    }
+
+    /// The underlying device, for checks that read the superblock copies directly.
+    pub(crate) fn device_mut(&mut self) -> &mut D {
+        &mut self.dev
     }
 
     /// Returns the handle for tree `tree_id` in `subvolume`, or an empty tree if absent.

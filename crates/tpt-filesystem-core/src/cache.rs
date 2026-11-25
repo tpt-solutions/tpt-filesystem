@@ -8,8 +8,14 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-/// Default capacity, in blocks.
-pub const DEFAULT_CAPACITY: usize = 4096;
+/// Default cache size in bytes (SPEC.md Phase 4: 256 MiB).
+pub const DEFAULT_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Number of blocks of `block_size` bytes that fit in [`DEFAULT_CAPACITY_BYTES`]. Always at
+/// least one block.
+pub fn default_capacity(block_size: usize) -> usize {
+    (DEFAULT_CAPACITY_BYTES / block_size.max(1)).max(1)
+}
 
 /// Counts of cache lookups since the cache was created.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -134,6 +140,14 @@ mod tests {
         cache.insert(5, &[8]);
         assert_eq!(cache.get(5), Some(alloc::vec![8]));
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn default_capacity_is_256_mib_of_blocks() {
+        assert_eq!(default_capacity(4096), 65536);
+        assert_eq!(default_capacity(65536), 4096);
+        assert_eq!(default_capacity(512), 524288);
+        assert_eq!(default_capacity(0), DEFAULT_CAPACITY_BYTES);
     }
 
     #[test]
