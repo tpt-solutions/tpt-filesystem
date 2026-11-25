@@ -45,7 +45,9 @@ impl Allocator {
         if cursor < total {
             free.insert(cursor, total - cursor);
         }
-        Self { free }
+        let allocator = Self { free };
+        debug_assert!(allocator.is_well_formed());
+        allocator
     }
 
     /// Allocates `count` contiguous blocks using first fit and returns the first block.
@@ -63,6 +65,7 @@ impl Allocator {
         if len > count {
             self.free.insert(start + count, len - count);
         }
+        debug_assert!(self.is_well_formed());
         Ok(start)
     }
 
@@ -82,6 +85,7 @@ impl Allocator {
         if len > count {
             self.free.insert(start, len - count);
         }
+        debug_assert!(self.is_well_formed());
         Ok(start + len - count)
     }
 
@@ -101,6 +105,7 @@ impl Allocator {
         if block + 1 < start + len {
             self.free.insert(block + 1, start + len - block - 1);
         }
+        debug_assert!(self.is_well_formed());
         true
     }
 
@@ -138,7 +143,30 @@ impl Allocator {
             new_len += next_len;
         }
         self.free.insert(new_start, new_len);
+        debug_assert!(self.is_well_formed());
         Ok(())
+    }
+
+    /// True when every run is non-empty and runs are in order, disjoint and not adjacent.
+    /// Adjacent runs must have been merged, so this is the invariant that frees maintain.
+    /// Mutators assert it in debug builds.
+    pub fn is_well_formed(&self) -> bool {
+        let mut previous_end: Option<u64> = None;
+        for (&start, &len) in &self.free {
+            if len == 0 {
+                return false;
+            }
+            if let Some(end) = previous_end
+                && start <= end
+            {
+                return false;
+            }
+            previous_end = start.checked_add(len);
+            if previous_end.is_none() {
+                return false;
+            }
+        }
+        true
     }
 
     /// Total number of free blocks.
@@ -155,6 +183,36 @@ impl Allocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn random_operations_keep_the_runs_well_formed() {
+        // A fixed-seed generator, so the sequence is the same on every run.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let total = 512u64;
+        let mut alloc = Allocator::from_used(0, total, &[]);
+        let mut held: Vec<(u64, u64)> = Vec::new();
+        for _ in 0..2000 {
+            let r = next();
+            if r % 3 == 0 && !held.is_empty() {
+                let (start, count) = held.swap_remove((r as usize / 3) % held.len());
+                alloc.free(start, count).unwrap();
+            } else if let Ok(start) = alloc.alloc(1 + (r >> 8) % 8) {
+                held.push((start, 1 + (r >> 8) % 8));
+            }
+            assert!(alloc.is_well_formed(), "after op, runs: {:?}", alloc.free);
+        }
+        for (start, count) in held {
+            alloc.free(start, count).unwrap();
+        }
+        assert_eq!(alloc.free_blocks(), total, "everything returned");
+        assert_eq!(alloc.extents().count(), 1, "and merged back into one run");
+    }
 
     #[test]
     fn from_used_builds_gaps() {

@@ -487,11 +487,57 @@ fn merge_with_sibling<S: NodeStore>(
         _ => return Err(Error::CorruptNode),
     };
     if node_len(&merged) > store.block_size() {
-        return Ok(());
+        return redistribute(store, tree, children, left, merged);
     }
     children[left].1 = write_node(store, tree, &merged)?;
     children.remove(left + 1);
     Ok(())
+}
+
+/// Rebalances two adjacent siblings that do not fit in one node: the entries of both are
+/// split again at the byte midpoint, so both nodes end up about half full or more. The left
+/// node keeps its key. The right node gets the key of its first entry. Nothing is written
+/// unless both new halves fit.
+fn redistribute<S: NodeStore>(
+    store: &mut S,
+    tree: &Tree,
+    parent: &mut [(Key, u64)],
+    left: usize,
+    merged: Node,
+) -> Result<()> {
+    let block = store.block_size();
+    let (a, b) = split_in_half(merged);
+    if node_len(&a) > block || node_len(&b) > block {
+        return Ok(());
+    }
+    let right_key = match &b {
+        Node::Leaf(items) => items[0].0,
+        Node::Internal(entries) => entries[0].0,
+    };
+    parent[left].1 = write_node(store, tree, &a)?;
+    parent[left + 1] = (right_key, write_node(store, tree, &b)?);
+    Ok(())
+}
+
+/// Splits the entries of a node into two non-empty halves of roughly equal bytes.
+fn split_in_half(node: Node) -> (Node, Node) {
+    match node {
+        Node::Leaf(mut items) => {
+            let sizes: Vec<usize> = items
+                .iter()
+                .map(|(_, v)| LEAF_ENTRY_OVERHEAD + v.len())
+                .collect();
+            let at = byte_split(&sizes);
+            let right = items.split_off(at);
+            (Node::Leaf(items), Node::Leaf(right))
+        }
+        Node::Internal(mut entries) => {
+            let sizes = alloc::vec![INTERNAL_ENTRY; entries.len()];
+            let at = byte_split(&sizes);
+            let right = entries.split_off(at);
+            (Node::Internal(entries), Node::Internal(right))
+        }
+    }
 }
 
 /// Lowers the root while it is an internal node with a single child.
@@ -755,6 +801,103 @@ mod tests {
         let items = range(&mut store, &tree, 0, Key::MAX).unwrap();
         assert_eq!(items.len(), 40);
         assert!(items.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    #[test]
+    fn mixed_value_sizes_match_a_model_through_deletes_and_redistribution() {
+        // Values of very different sizes make siblings that cannot be merged, which is the case
+        // redistribution handles. The tree must agree with a model after every step.
+        use alloc::collections::BTreeMap;
+        let mut store = new_store(512, 8 * 1024 * 1024);
+        let mut tree = Tree::empty(9);
+        let mut model: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let max = max_value_len(512);
+        for step in 0..1500u64 {
+            let r = next();
+            let key = r % 400;
+            if r % 4 == 0 {
+                let was = model.remove(&key).is_some();
+                assert_eq!(delete(&mut store, &mut tree, Key::from(key)).unwrap(), was);
+            } else {
+                let len = if (r >> 20) % 3 == 0 {
+                    max
+                } else {
+                    1 + (r >> 12) as usize % 16
+                };
+                let v = alloc::vec![(key % 251) as u8; len];
+                insert(&mut store, &mut tree, Key::from(key), &v).unwrap();
+                model.insert(key, v);
+            }
+            if step % 50 == 0 {
+                for k in 0..400u64 {
+                    let got = get(&mut store, &tree, Key::from(k)).unwrap();
+                    assert_eq!(got.as_ref(), model.get(&k), "key {k} at step {step}");
+                }
+                let items = range(&mut store, &tree, 0, Key::MAX).unwrap();
+                let expect: Vec<(Key, Vec<u8>)> = model
+                    .iter()
+                    .map(|(k, v)| (Key::from(*k), v.clone()))
+                    .collect();
+                assert_eq!(items, expect, "range at step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn underfull_leaf_beside_a_full_sibling_is_rebalanced() {
+        // Keys 0..30 have 4-byte values and keys 30..90 have 120-byte values. The first leaf
+        // holds small values, so it can be underfull while its neighbour is full of big ones.
+        // Deleting keys 0..=12 leaves the leaf of keys 12..19 with 7 entries (240 bytes, at
+        // most half of a 512-byte node). Its sibling has 11 entries, so the two cannot merge.
+        let mut store = new_store(512, 8 * 1024 * 1024);
+        let mut tree = Tree::empty(9);
+        let value = |k: u64| alloc::vec![k as u8; if k < 30 { 4 } else { 120 }];
+        for k in 0..90u64 {
+            insert(&mut store, &mut tree, Key::from(k), &value(k)).unwrap();
+        }
+        for k in 0..=12u64 {
+            assert!(delete(&mut store, &mut tree, Key::from(k)).unwrap());
+        }
+
+        // Walk down the left edge to the level whose children are leaves.
+        let mut ptr = tree.root;
+        let children = loop {
+            let Node::Internal(children) = read_node(&mut store, ptr).unwrap().0 else {
+                panic!("reached a leaf above the leaf level");
+            };
+            if matches!(
+                read_node(&mut store, children[0].1).unwrap().0,
+                Node::Leaf(_)
+            ) {
+                break children;
+            }
+            ptr = children[0].1;
+        };
+        let leaf_len =
+            |store: &mut BlockStore<MemDevice>, ptr: u64| match read_node(store, ptr).unwrap().0 {
+                Node::Leaf(items) => items.len(),
+                Node::Internal(_) => panic!("expected a leaf"),
+            };
+        // Without redistribution this leaf would still hold 7 entries.
+        let first = leaf_len(&mut store, children[0].1);
+        let second = leaf_len(&mut store, children[1].1);
+        assert!(
+            first >= 10,
+            "the underfull leaf took entries from its sibling: {first}"
+        );
+        assert_eq!(first + second, 18, "no entries were lost");
+
+        for k in 0..90u64 {
+            let found = get(&mut store, &tree, Key::from(k)).unwrap();
+            assert_eq!(found, (k > 12).then(|| value(k)), "key {k}");
+        }
     }
 
     #[test]

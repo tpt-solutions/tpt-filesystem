@@ -601,6 +601,56 @@ impl<D: BlockDevice> Volume<D> {
         Ok(report)
     }
 
+    /// Finds the first byte at or after `offset` that is stored data (`lseek` with
+    /// `SEEK_DATA`). Data is any block the file maps, so a hole is skipped.
+    ///
+    /// Returns `None` when there is no data at or after `offset`, which is `ENXIO` in
+    /// `lseek`. Reads only the file's extent runs.
+    pub fn seek_data(&mut self, ino: u64, offset: u64) -> Result<Option<u64>> {
+        let node = self.require_file(ino)?;
+        self.check(&node, permissions::READ)?;
+        if offset >= node.size {
+            return Ok(None);
+        }
+        let bs = self.block_size() as u64;
+        let index = offset / bs;
+        for (start, run) in extent::runs(&mut self.store, self.subvolume, ino)? {
+            let end = start + run.length;
+            if end <= index {
+                continue;
+            }
+            let at = offset.max(start.max(index) * bs);
+            return Ok((at < node.size).then_some(at));
+        }
+        Ok(None)
+    }
+
+    /// Finds the first hole at or after `offset` (`lseek` with `SEEK_HOLE`). The end of the
+    /// file counts as a hole, so a file with no hole after `offset` returns its size.
+    ///
+    /// Returns `None` when `offset` is at or past the end of the file, which is `ENXIO` in
+    /// `lseek`.
+    pub fn seek_hole(&mut self, ino: u64, offset: u64) -> Result<Option<u64>> {
+        let node = self.require_file(ino)?;
+        self.check(&node, permissions::READ)?;
+        if offset >= node.size {
+            return Ok(None);
+        }
+        let bs = self.block_size() as u64;
+        let mut block = offset / bs;
+        for (start, run) in extent::runs(&mut self.store, self.subvolume, ino)? {
+            let end = start + run.length;
+            if end <= block {
+                continue;
+            }
+            if start > block {
+                break;
+            }
+            block = end;
+        }
+        Ok(Some(offset.max(block * bs).min(node.size)))
+    }
+
     /// Sets the size of regular file `ino`. Only a writer may do this.
     ///
     /// Shrinking frees the blocks wholly past the new end, and zeroes the tail of the block
