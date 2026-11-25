@@ -15,6 +15,7 @@ when the image cannot be opened. Scripts should treat anything but 0 as an alert
 | Check | Frequency | Changes the image? |
 | --- | --- | --- |
 | `tpt-filesystem-scrub IMAGE` | Regularly, for example weekly | No (replays a pending intent log, as any open does) |
+| `tpt-filesystem-scrub --repair IMAGE` | After a scrub alert, when snapshots exist | Yes: rewrites damaged data blocks from snapshots |
 | `tpt-filesystem-fsck IMAGE` | After any crash, I/O error, or scrub alert | No, without `--repair` |
 
 Scrub reads every metadata node and every mapped data block through its checksum, and lists
@@ -63,8 +64,9 @@ short count as an error.
 ### Damaged superblock
 
 The superblock is kept in two copies, and the newer valid copy is used. Losing one copy is
-tolerated. If both are damaged, the image does not mount (`NoValidSuperblock`). Restore from
-backup.
+tolerated. `tpt-filesystem-fsck` reports a damaged copy as `superblock copy N is damaged`.
+`--repair` rewrites it from the valid copy. If both are damaged, the image does not mount
+(`NoValidSuperblock`). Restore from backup.
 
 ## Snapshots and subvolumes
 
