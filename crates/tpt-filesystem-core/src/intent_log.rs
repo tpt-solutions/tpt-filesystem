@@ -320,6 +320,44 @@ mod tests {
     use crate::block::MemDevice;
 
     #[test]
+    fn record_fields_sit_at_their_on_disk_offsets() {
+        let alg = ChecksumAlgorithm::Crc32c;
+        let data = [0xEEu8; 5];
+        let bytes = encode_record(0x0102, TYPE_COMMIT, 0x0304, &data, alg).unwrap();
+        assert_eq!(
+            bytes.len(),
+            record_len(data.len()),
+            "padded to a multiple of 8"
+        );
+        assert_eq!(&bytes[0..8], &0x0102u64.to_le_bytes(), "sequence at 0");
+        assert_eq!(&bytes[8..12], &TYPE_COMMIT.to_le_bytes(), "kind at 8");
+        assert_eq!(
+            &bytes[12..16],
+            &[0, 0, 0, 0],
+            "node flag at 12 is zero for commits"
+        );
+        assert_eq!(&bytes[16..24], &0x0304u64.to_le_bytes(), "target at 16");
+        assert_eq!(&bytes[24..28], &5u32.to_le_bytes(), "data length at 24");
+        assert_eq!(
+            &bytes[28..32],
+            &[0; 4],
+            "bytes 28..32 are reserved and zero"
+        );
+        assert_eq!(
+            &bytes[RECORD_HEADER..RECORD_HEADER + 5],
+            &data,
+            "data follows the 64-byte header"
+        );
+
+        let node = encode_record(1, TYPE_NODE, 2, &data, alg).unwrap();
+        assert_eq!(
+            &node[12..16],
+            &1u32.to_le_bytes(),
+            "node flag at 12 is set for nodes"
+        );
+    }
+
+    #[test]
     fn record_round_trips_and_detects_corruption() {
         let alg = ChecksumAlgorithm::Crc32c;
         let bytes = encode_record(7, TYPE_NODE, 42, &[9u8; 13], alg).unwrap();

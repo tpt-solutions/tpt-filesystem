@@ -228,6 +228,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bucket_entries_sit_at_their_on_disk_offsets() {
+        let entries = [DirEntry {
+            inode: 0x0102_0304_0506_0708,
+            file_type: FileType::Regular,
+            name: "ab".into(),
+        }];
+        let b = encode_bucket(&entries);
+        assert_eq!(
+            b.len(),
+            ENTRY_HEADER + 2,
+            "header is 12 bytes, then the name"
+        );
+        assert_eq!(
+            &b[0..8],
+            &0x0102_0304_0506_0708u64.to_le_bytes(),
+            "inode at 0"
+        );
+        assert_eq!(&b[8..10], &2u16.to_le_bytes(), "name length at 8");
+        assert_eq!(b[10], FileType::Regular as u8, "file type at 10");
+        assert_eq!(b[11], 0, "flags at 11 are zero");
+        assert_eq!(&b[12..], b"ab", "name follows the header");
+        assert_eq!(decode_bucket(&b).unwrap(), entries.to_vec());
+    }
+
+    #[test]
     fn siphash_reference_vectors() {
         let key: [u8; 16] = core::array::from_fn(|i| i as u8);
         // Reference outputs for SipHash-2-4 with key 00..0f, from the SipHash paper.

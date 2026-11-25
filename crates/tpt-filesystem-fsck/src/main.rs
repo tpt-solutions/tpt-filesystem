@@ -19,6 +19,8 @@
 //! Exit status: 0 if the image is consistent (after any repair), 2 if problems remain, 1 if
 //! the image cannot be opened. Run it on an unmounted image.
 
+#![forbid(unsafe_code)]
+
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;

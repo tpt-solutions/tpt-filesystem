@@ -14,6 +14,8 @@
 //! code automatically. tpt-proof does not translate MIR yet (its SPEC section 5), so the
 //! two are reconciled by review.
 
+#![forbid(unsafe_code)]
+
 use tpt_proof_contract::{Expr, Sort, Vc};
 
 fn var(name: &str) -> Expr {

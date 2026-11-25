@@ -325,6 +325,32 @@ mod tests {
     }
 
     #[test]
+    fn header_fields_sit_at_their_on_disk_offsets() {
+        let alg = ChecksumAlgorithm::Crc32c;
+        let mut inode = Inode::new(0x0101, S_IFREG | 0o600, 0x0202);
+        inode.size = 0x0303;
+        inode.blocks = 0x0404;
+        inode.extent_tree_ptr = 0x0505;
+        inode.xattr_tree_ptr = 0x0606;
+        inode.flags = FLAG_NODUMP;
+        inode.generation = 0x0707;
+        let b = inode.encode(alg).unwrap();
+        assert_eq!(
+            b.len(),
+            HEADER_LEN,
+            "no inline data means exactly the header"
+        );
+        assert_eq!(get_u64(&b, 0), 0x0101, "number at 0");
+        assert_eq!(get_u32(&b, 8), S_IFREG | 0o600, "mode at 8");
+        assert_eq!(get_u64(&b, 24), 0x0303, "size at 24");
+        assert_eq!(get_u64(&b, 32), 0x0404, "blocks at 32");
+        assert_eq!(get_u64(&b, 72), 0x0505, "extent tree pointer at 72");
+        assert_eq!(get_u64(&b, 80), 0x0606, "xattr tree pointer at 80");
+        assert_eq!(get_u32(&b, 88), FLAG_NODUMP, "flags at 88");
+        assert_eq!(get_u32(&b, 92), 0x0707, "generation at 92");
+    }
+
+    #[test]
     fn inode_round_trips_and_detects_corruption() {
         let alg = ChecksumAlgorithm::Crc32c;
         let mut inode = Inode::new(7, S_IFREG | 0o644, 99);

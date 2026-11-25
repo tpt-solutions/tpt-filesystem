@@ -8,6 +8,8 @@
 //! blocks, a 128M intent log (SPEC.md section 5), and CRC-32C checksums. The image is
 //! created with a root directory. An existing image is only overwritten with `--force`.
 
+#![forbid(unsafe_code)]
+
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;

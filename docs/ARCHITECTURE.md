@@ -103,6 +103,20 @@ Tests live with each crate and in `tests/`:
 writer, so there is no parallel write path. Fine-grained locking and snapshot-isolation
 transactions are not built.
 
+## Timestamps
+
+The caller supplies `now` (nanoseconds) to every operation that changes a file, so the core
+never reads a clock. Each operation changes these timestamps, which the tests in
+`tests/timestamps.rs` pin:
+
+- Data changes (write, truncate) set the file's mtime and ctime.
+- Metadata changes (mode, owner, flags, link count, rename, xattr and ACL changes) set the
+  file's ctime.
+- A change to a name (create, unlink, rmdir, link, symlink, rename) sets the parent
+  directory's mtime and ctime.
+- Reads never change atime, which changes only when set explicitly (`set_times`). This is the
+  `noatime` policy, chosen so that reads do not have to write.
+
 ## Where to change things
 
 | To change | Start in |
