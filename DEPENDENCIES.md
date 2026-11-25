@@ -21,24 +21,24 @@ Each crate ships its MIT license text (`LICENSE-MIT`, or `LICENSE` for `generic-
 
 ## Planned dependencies (SPEC.md section 17)
 
-These are **expected** SPDX values and have **not yet been verified** against crate metadata. Verify each one before adding it, then move it to the table above.
+These were checked against crate metadata (`cargo metadata`, scratch project, latest versions at the audit date 2026-11-26). The Verified column gives the version and SPDX found. Move a row to the table above before adding the crate to the workspace. `zstd` does not match the expected MIT.
 
 | Crate | Expected SPDX | Use | Verified |
 |---|---|---|---|
-| bitflags | MIT OR Apache-2.0 | Bit flag types | [ ] |
-| log | MIT OR Apache-2.0 | Logging facade | [ ] |
-| spin | MIT | Synchronization (no_std) | [ ] |
+| bitflags | MIT OR Apache-2.0 | Bit flag types | [x] 2.13.2 `MIT OR Apache-2.0` |
+| log | MIT OR Apache-2.0 | Logging facade | [x] 0.4.35 `MIT OR Apache-2.0` |
+| spin | MIT | Synchronization (no_std) | [x] 0.12.3 `MIT` |
 | fuser | MIT | FUSE library | [ ] |
-| clap | MIT OR Apache-2.0 | CLI parsing | [ ] |
-| serde | MIT OR Apache-2.0 | Serialization | [ ] |
-| serde_json | MIT OR Apache-2.0 | JSON output | [ ] |
-| uuid | Apache-2.0 OR MIT | UUIDs | [ ] |
-| chrono | MIT OR Apache-2.0 | Timestamps | [ ] |
-| crc32c | Apache-2.0 OR MIT | CRC32C checksums (CRC-32C is implemented in-tree; not needed) | [ ] |
-| lz4_flex | MIT | LZ4 compression | [ ] |
-| zstd | MIT (bundled libzstd: BSD) | Zstd compression | [ ] |
-| rayon | MIT OR Apache-2.0 | Parallelism | [ ] |
-| tempfile | MIT OR Apache-2.0 | Test fixtures | [ ] |
+| clap | MIT OR Apache-2.0 | CLI parsing | [x] 4.6.10 `MIT OR Apache-2.0` |
+| serde | MIT OR Apache-2.0 | Serialization | [x] 1.0.229 `MIT OR Apache-2.0` |
+| serde_json | MIT OR Apache-2.0 | JSON output | [x] 1.0.154 `MIT OR Apache-2.0` |
+| uuid | Apache-2.0 OR MIT | UUIDs | [x] 1.29.3 `Apache-2.0 OR MIT` |
+| chrono | MIT OR Apache-2.0 | Timestamps | [x] 0.4.45 `MIT OR Apache-2.0` |
+| crc32c | Apache-2.0 OR MIT | CRC32C checksums (CRC-32C is implemented in-tree; not needed) | [x] 0.6.9 `MIT OR Apache-2.0` |
+| lz4_flex | MIT | LZ4 compression | [x] 0.14.2 `MIT` |
+| zstd | MIT (bundled libzstd: BSD) | Zstd compression | [ ] **Not MIT.** 0.14.5 is `BSD-3-Clause`; zstd-sys 2.2.0 is `BSD-3-Clause AND BSD-2-Clause`. Needs a policy decision (see TODO.md) |
+| rayon | MIT OR Apache-2.0 | Parallelism | [x] 1.12.0 `MIT OR Apache-2.0` |
+| tempfile | MIT OR Apache-2.0 | Test fixtures | [x] 3.27.0 `MIT OR Apache-2.0` |
 
 Removed from the plan: `zerocopy` and `bytemuck` (SPEC Appendix B8), and `sha2` (now current).
 
@@ -57,4 +57,5 @@ Removed from the plan: `zerocopy` and `bytemuck` (SPEC Appendix B8), and `sha2` 
 | 2026-11-01 | Initial audit file created; no dependencies yet | TPT Solutions |
 | 2026-11-01 | Added `sha2` 0.10.9 (optional, `sha256` feature) and its transitive tree. Verified SPDX from `cargo metadata`, checked each crate's license file, `cargo deny check licenses` passes | TPT Solutions |
 | 2026-11-01 | Added tpt-proof as a git dependency, pinned to commit `7476fbf` at https://github.com/tpt-solutions/tpt-proof (work in progress). Only `tpt-proof-kernel` and `tpt-proof-contract` are used; both have no dependencies. The `tpt-proof` facade is not used because it pulls in `syn` and `unicode-ident` (AND Unicode-3.0), which the MIT-only policy rejects. `deny.toml` allows this one git source. Verified by `cargo deny check` | TPT Solutions |
+| 2026-11-26 | Verified the planned SPDX strings in SPEC.md section 17 against crate metadata. All match except `zstd`, which is `BSD-3-Clause` (not MIT) | TPT Solutions |
 | 2026-11-01 | Considered `lz4_flex` 0.14.0 (MIT, no dependencies with default features off) for compression. Not added: compression is deferred (SPEC B38). Recorded so the choice is not lost | TPT Solutions |
