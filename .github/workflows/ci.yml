@@ -53,6 +53,25 @@ jobs:
       - name: Mount, exercise, unmount, check
         run: sudo bash scripts/fuse-smoke.sh target/debug
 
+  pjdfstest:
+    name: POSIX conformance (pjdfstest on FUSE)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install FUSE and the pjdfstest build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fuse3 attr e2fsprogs git autoconf automake libtool make perl libtest-harness-perl
+      - name: Load the fuse module
+        run: sudo modprobe fuse && ls -l /dev/fuse
+      - run: cargo build --workspace
+      # Fetches pjdfstest at a pinned commit (GPL-2.0, not part of this repository), builds it,
+      # runs the whole suite against a FUSE mount, then checks the image.
+      - name: Run pjdfstest
+        run: sudo bash scripts/pjdfstest.sh target/debug
+
   fmt:
     name: Format
     runs-on: ubuntu-latest
