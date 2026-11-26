@@ -5,6 +5,7 @@
 //! clock is injected so timestamps are deterministic in tests. Each request sets the
 //! caller's uid and gid as the credentials for its operation.
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -12,7 +13,7 @@ use tpt_filesystem_core::Error;
 use tpt_filesystem_core::block::BlockDevice;
 use tpt_filesystem_core::inode::{self, FileType as CoreType};
 use tpt_filesystem_core::layout::put_u32;
-use tpt_filesystem_core::permissions::Credentials;
+use tpt_filesystem_core::permissions::{self, Credentials};
 use tpt_filesystem_core::volume::Volume;
 
 use crate::attr::{self, Kind, NodeAttr, to_core, to_fuse};
@@ -73,6 +74,11 @@ pub struct Server<D: BlockDevice> {
     vol: Volume<D>,
     block_size: u64,
     clock: fn() -> u64,
+    /// Open handles per inode. A file with handles open may be unlinked, and then stays
+    /// stored until the last handle is released.
+    open_counts: BTreeMap<u64, u32>,
+    /// Files unlinked while open. Freed when their last handle is released.
+    orphans: BTreeSet<u64>,
 }
 
 impl<D: BlockDevice> Server<D> {
@@ -83,6 +89,8 @@ impl<D: BlockDevice> Server<D> {
             vol,
             block_size,
             clock,
+            open_counts: BTreeMap::new(),
+            orphans: BTreeSet::new(),
         }
     }
 
@@ -125,7 +133,7 @@ impl<D: BlockDevice> Server<D> {
                 self.entry(entry.inode)
             }
             op::GETATTR => self.attr_out(ino),
-            op::SETATTR => self.setattr(ino, body, now),
+            op::SETATTR => self.setattr(ino, body, now, (h.uid, h.gid)),
             op::IOCTL => self.ioctl(ino, body, now),
             op::LSEEK => {
                 let offset = arg_u64(body, 8)?;
@@ -176,7 +184,13 @@ impl<D: BlockDevice> Server<D> {
             }
             op::UNLINK => {
                 let (name, _) = text(body)?;
-                core(self.vol.unlink(ino, name, now))?;
+                // A file with handles open is kept until they close, so its data stays readable.
+                let victim = core(self.vol.lookup(ino, name))?.map(|entry| entry.inode);
+                let keep = victim.is_some_and(|v| self.open_count(v) > 0);
+                let kept = core(self.vol.unlink_keep_open(ino, name, now, keep))?;
+                if let (true, Some(victim)) = (kept, victim) {
+                    self.orphans.insert(victim);
+                }
                 Ok(Vec::new())
             }
             op::RMDIR => {
@@ -202,6 +216,7 @@ impl<D: BlockDevice> Server<D> {
                 if node.is_dir() {
                     return Err(errno::EISDIR);
                 }
+                self.opened(ino);
                 Ok(p::open_bytes(0).to_vec())
             }
             op::READ => {
@@ -221,7 +236,12 @@ impl<D: BlockDevice> Server<D> {
                 self.block_size as u32,
             )
             .to_vec()),
-            op::FSYNC | op::RELEASE => {
+            op::FSYNC => {
+                core(self.vol.sync())?;
+                Ok(Vec::new())
+            }
+            op::RELEASE => {
+                self.close(ino);
                 core(self.vol.sync())?;
                 Ok(Vec::new())
             }
@@ -269,9 +289,21 @@ impl<D: BlockDevice> Server<D> {
                 }
             }
             op::ACCESS => {
-                // Each operation checks permissions as the caller, so access only needs the
-                // inode to exist.
-                core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?;
+                // The mask is R_OK (4), W_OK (2) and X_OK (1), as in access(2). Zero only checks
+                // that the inode exists. The kernel asks here for each permission check on this
+                // mount, because permissions are enforced by the filesystem.
+                let mask = arg_u32(body, 0)?;
+                let mut want = 0;
+                if mask & 4 != 0 {
+                    want |= permissions::READ;
+                }
+                if mask & 2 != 0 {
+                    want |= permissions::WRITE;
+                }
+                if mask & 1 != 0 {
+                    want |= permissions::EXECUTE;
+                }
+                core(self.vol.access(ino, want))?;
                 Ok(Vec::new())
             }
             op::CREATE => {
@@ -286,6 +318,7 @@ impl<D: BlockDevice> Server<D> {
                     now,
                 ))?;
                 let mut out = self.entry(new)?;
+                self.opened(new);
                 out.extend_from_slice(&p::open_bytes(0));
                 Ok(out)
             }
@@ -315,28 +348,44 @@ impl<D: BlockDevice> Server<D> {
         Ok(p::attr_out_bytes(&a, self.block_size as u32).to_vec())
     }
 
-    fn setattr(&mut self, ino: u64, body: &[u8], now: u64) -> Res {
+    fn setattr(&mut self, ino: u64, body: &[u8], now: u64, caller: (u32, u32)) -> Res {
         let valid = arg_u32(body, 0)?;
         let node = core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?;
         if valid & setattr::SIZE != 0 {
             let size = arg_u64(body, 16)?;
-            core(self.vol.truncate(ino, size, now))?;
+            // With a file handle (ftruncate), permission was checked when the file was opened.
+            if valid & setattr::FH != 0 {
+                core(self.vol.truncate_open_file(ino, size, now))?;
+            } else {
+                core(self.vol.truncate(ino, size, now))?;
+            }
         }
         if valid & setattr::MODE != 0 {
             let mode = arg_u32(body, 68)?;
             core(self.vol.set_mode(ino, mode & 0o7777, now))?;
         }
-        let time_bits = setattr::ATIME | setattr::MTIME | setattr::ATIME_NOW | setattr::MTIME_NOW;
-        if valid & time_bits != 0 {
-            let atime = (valid & setattr::ATIME != 0)
-                .then(|| time_ns(body, 32, 56))
-                .transpose()?;
-            let mtime = (valid & setattr::MTIME != 0)
-                .then(|| time_ns(body, 40, 60))
-                .transpose()?;
-            let atime = atime.or((valid & setattr::ATIME_NOW != 0).then_some(now));
-            let mtime = mtime.or((valid & setattr::MTIME_NOW != 0).then_some(now));
+        // A time is explicit when its ATIME/MTIME bit is set without the _NOW bit. Explicit
+        // times are the owner's to set. "Now" needs only write permission, as UTIME_NOW does.
+        let explicit_atime = valid & setattr::ATIME != 0 && valid & setattr::ATIME_NOW == 0;
+        let explicit_mtime = valid & setattr::MTIME != 0 && valid & setattr::MTIME_NOW == 0;
+        if explicit_atime || explicit_mtime {
+            let atime = if explicit_atime {
+                Some(time_ns(body, 32, 56)?)
+            } else {
+                (valid & setattr::ATIME_NOW != 0).then_some(now)
+            };
+            let mtime = if explicit_mtime {
+                Some(time_ns(body, 40, 60)?)
+            } else {
+                (valid & setattr::MTIME_NOW != 0).then_some(now)
+            };
             core(self.vol.set_times(ino, atime, mtime, now))?;
+        } else {
+            let atime = valid & setattr::ATIME_NOW != 0;
+            let mtime = valid & setattr::MTIME_NOW != 0;
+            if atime || mtime {
+                core(self.vol.set_times_to_now(ino, atime, mtime, now))?;
+            }
         }
         if valid & (setattr::UID | setattr::GID) != 0 {
             let uid = if valid & setattr::UID != 0 {
@@ -349,9 +398,41 @@ impl<D: BlockDevice> Server<D> {
             } else {
                 node.gid
             };
+            // The kernel has already checked that a caller may give the file to this group
+            // (default_permissions). The driver cannot see the caller's supplementary groups,
+            // so the group is taken as the caller's for this one change.
+            if valid & setattr::GID != 0 {
+                let groups = [gid];
+                if let Ok(creds) = Credentials::new(caller.0, caller.1).with_groups(&groups) {
+                    self.vol.set_credentials(creds);
+                }
+            }
             core(self.vol.chown(ino, uid, gid, now))?;
         }
         self.attr_out(ino)
+    }
+
+    fn open_count(&self, ino: u64) -> u32 {
+        self.open_counts.get(&ino).copied().unwrap_or(0)
+    }
+
+    fn opened(&mut self, ino: u64) {
+        *self.open_counts.entry(ino).or_insert(0) += 1;
+    }
+
+    /// Records a release. The last release of a file that was unlinked while open frees it.
+    /// Errors are not reported: the kernel does not wait for a release, and a file left behind
+    /// is an orphan that a check reports.
+    fn close(&mut self, ino: u64) {
+        let count = self.open_count(ino);
+        if count > 1 {
+            self.open_counts.insert(ino, count - 1);
+            return;
+        }
+        self.open_counts.remove(&ino);
+        if self.orphans.remove(&ino) {
+            let _ = self.vol.release_orphan(ino);
+        }
     }
 
     /// The attribute-flag ioctls, FS_IOC_GETFLAGS and FS_IOC_SETFLAGS, which lsattr and chattr
@@ -997,6 +1078,62 @@ mod tests {
             "some blocks are in use"
         );
         assert_eq!(get_u32(&out, 40), 1024);
+    }
+
+    #[test]
+    fn a_file_unlinked_while_open_stays_readable_until_the_last_release() {
+        let mut s = server();
+        let (err, created) = call(
+            &mut s,
+            request(
+                op::CREATE,
+                FUSE_ROOT,
+                ROOT_CALLER,
+                &create_body(0o100644, 0, "gone"),
+            ),
+        );
+        assert_eq!(err, 0);
+        let file = entry_nodeid(&created);
+        let mut write = alloc::vec![0u8; 40];
+        put_u64(&mut write, 8, 0);
+        write.extend_from_slice(b"kept");
+        assert_eq!(
+            call(&mut s, request(op::WRITE, file, ROOT_CALLER, &write)).0,
+            0
+        );
+
+        // Unlink while the create's handle is still open.
+        assert_eq!(
+            call(
+                &mut s,
+                request(op::UNLINK, FUSE_ROOT, ROOT_CALLER, &cname("gone"))
+            )
+            .0,
+            0
+        );
+        let mut read = alloc::vec![0u8; 40];
+        put_u64(&mut read, 8, 0);
+        put_u32(&mut read, 16, 4);
+        let (err, data) = call(&mut s, request(op::READ, file, ROOT_CALLER, &read));
+        assert_eq!(err, 0, "still readable while open");
+        assert_eq!(data, b"kept");
+        assert_eq!(
+            call(&mut s, request(op::GETATTR, file, ROOT_CALLER, &[0; 16])).0,
+            0,
+            "stored while open"
+        );
+
+        // The last release frees it.
+        let release = alloc::vec![0u8; 24];
+        assert_eq!(
+            call(&mut s, request(op::RELEASE, file, ROOT_CALLER, &release)).0,
+            0
+        );
+        assert_ne!(
+            call(&mut s, request(op::GETATTR, file, ROOT_CALLER, &[0; 16])).0,
+            0,
+            "freed after the last release"
+        );
     }
 
     #[test]

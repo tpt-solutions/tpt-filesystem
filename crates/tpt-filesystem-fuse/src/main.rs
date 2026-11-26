@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `tpt-filesystem-fuse`: mounts a tpt-filesystem image.
 //!
-//! Usage: `tpt-filesystem-fuse IMAGE MOUNTPOINT`
+//! Usage: `tpt-filesystem-fuse [--allow-other] IMAGE MOUNTPOINT`
 //!
 //! The mount runs in the foreground until it is unmounted (`fusermount -u MOUNTPOINT`, or
 //! `umount MOUNTPOINT` as root). Unmounting syncs the volume before the image is released.
 //! Mounting needs Linux with FUSE and root privileges.
+//!
+//! `--allow-other` lets users other than the mounting one use the mount. The filesystem then
+//! enforces its own permissions, as usual. Without it the kernel refuses other users outright.
 
 use std::process::ExitCode;
 
@@ -26,9 +29,13 @@ fn main() -> ExitCode {
             .unwrap_or(0)
     }
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let allow_other = args.first().is_some_and(|a| a == "--allow-other");
+    if allow_other {
+        args.remove(0);
+    }
     let [image, mountpoint] = args.as_slice() else {
-        eprintln!("usage: tpt-filesystem-fuse IMAGE MOUNTPOINT");
+        eprintln!("usage: tpt-filesystem-fuse [--allow-other] IMAGE MOUNTPOINT");
         return ExitCode::FAILURE;
     };
 
@@ -48,7 +55,7 @@ fn main() -> ExitCode {
     };
 
     let mut server = Server::new(vol, clock);
-    match mount_and_serve(&mut server, Path::new(mountpoint)) {
+    match mount_and_serve(&mut server, Path::new(mountpoint), allow_other) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("mount failed: {e}");
