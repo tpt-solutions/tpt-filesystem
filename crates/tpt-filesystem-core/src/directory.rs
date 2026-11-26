@@ -37,11 +37,11 @@ pub struct DirEntry {
 /// Rejects empty names, names longer than [`MAX_NAME_LEN`], `.` and `..`, and names
 /// containing `/` or NUL.
 pub fn validate_name(name: &str) -> Result<()> {
-    let invalid = name.is_empty()
-        || name.len() > MAX_NAME_LEN
-        || name == "."
-        || name == ".."
-        || name.bytes().any(|b| b == b'/' || b == 0);
+    if name.len() > MAX_NAME_LEN {
+        return Err(Error::NameTooLong);
+    }
+    let invalid =
+        name.is_empty() || name == "." || name == ".." || name.bytes().any(|b| b == b'/' || b == 0);
     if invalid {
         Err(Error::InvalidName)
     } else {
@@ -300,6 +300,6 @@ mod tests {
         assert_eq!(validate_name("a/b"), Err(Error::InvalidName));
         assert_eq!(validate_name("a\0b"), Err(Error::InvalidName));
         let long = "x".repeat(MAX_NAME_LEN + 1);
-        assert_eq!(validate_name(&long), Err(Error::InvalidName));
+        assert_eq!(validate_name(&long), Err(Error::NameTooLong));
     }
 }

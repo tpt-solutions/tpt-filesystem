@@ -59,6 +59,7 @@ pub fn of(error: Error) -> i32 {
         Error::DirectoryNotEmpty => ENOTEMPTY,
         Error::InvalidArgument | Error::NotASymlink => EINVAL,
         Error::InvalidName => EINVAL,
+        Error::NameTooLong => ENAMETOOLONG,
         Error::Unsupported => ENOSYS,
         Error::ReadOnly => EROFS,
         Error::NoSpace | Error::LogFull => ENOSPC,

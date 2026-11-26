@@ -43,8 +43,11 @@ pub enum Error {
     LogTooSmall,
     /// The intent log has no room for the records; a checkpoint is needed.
     LogFull,
-    /// A file name is empty, too long, `.`/`..`, or contains `/` or NUL.
+    /// A file name is empty, `.`/`..`, or contains `/` or NUL.
     InvalidName,
+    /// A file name is longer than [`crate::directory::MAX_NAME_LEN`] bytes. Linux reports
+    /// this as `ENAMETOOLONG`, not `EINVAL`.
+    NameTooLong,
     /// An entry with this name already exists.
     AlreadyExists,
     /// No such file or directory.
@@ -102,6 +105,7 @@ impl fmt::Display for Error {
             Error::LogTooSmall => write!(f, "intent log is smaller than the minimum"),
             Error::LogFull => write!(f, "intent log is full"),
             Error::InvalidName => write!(f, "invalid file name"),
+            Error::NameTooLong => write!(f, "file name too long"),
             Error::AlreadyExists => write!(f, "an entry with that name already exists"),
             Error::NotFound => write!(f, "no such file or directory"),
             Error::NotADirectory => write!(f, "not a directory"),

@@ -105,13 +105,13 @@ fn only_the_owner_may_chmod_and_only_root_may_chown() {
     let file = vol.create(dir, "a", FileType::Regular, 0o600, 1).unwrap();
 
     vol.set_credentials(BOB);
-    assert_eq!(vol.set_mode(file, 0o777, 2), Err(Error::PermissionDenied));
-    assert_eq!(vol.chown(file, 1001, 100, 2), Err(Error::PermissionDenied));
+    assert_eq!(vol.set_mode(file, 0o777, 2), Err(Error::NotPermitted));
+    assert_eq!(vol.chown(file, 1001, 100, 2), Err(Error::NotPermitted));
 
     vol.set_credentials(ALICE);
     vol.set_mode(file, 0o644, 2).unwrap();
     assert_eq!(vol.getattr(file).unwrap().unwrap().mode & 0o777, 0o644);
-    assert_eq!(vol.chown(file, 1001, 100, 2), Err(Error::PermissionDenied));
+    assert_eq!(vol.chown(file, 1001, 100, 2), Err(Error::NotPermitted));
 
     vol.set_credentials(Credentials::root());
     vol.chown(file, 1001, 100, 3).unwrap();
@@ -134,9 +134,13 @@ fn symlinks_store_and_return_their_target() {
         .create(ROOT_INODE, "plain", FileType::Regular, 0o644, 1)
         .unwrap();
     assert_eq!(vol.readlink(file), Err(Error::NotASymlink));
+    // A target longer than the inode can hold is stored as data, up to PATH_MAX - 1 bytes.
+    let long = "x".repeat(4000);
+    let link = vol.symlink(ROOT_INODE, "long", &long, 1).unwrap();
+    assert_eq!(vol.readlink(link).unwrap(), long);
     assert_eq!(
-        vol.symlink(ROOT_INODE, "huge", &"x".repeat(4000), 1),
-        Err(Error::ValueTooLarge)
+        vol.symlink(ROOT_INODE, "huge", &"x".repeat(4096), 1),
+        Err(Error::NameTooLong)
     );
 }
 

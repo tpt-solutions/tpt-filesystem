@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 use crate::extent::{self, Extent};
 use crate::inode::{
     self, FLAG_APPEND_ONLY, FLAG_IMMUTABLE, FileType, HEADER_LEN, Inode, KNOWN_FLAGS, ROOT_INODE,
-    S_IFDIR, S_IFLNK, S_IFMT,
+    S_IFDIR, S_IFLNK, S_IFMT, S_ISGID, S_ISUID, S_ISVTX, S_IXGRP,
 };
 use crate::permissions::{self, Credentials};
 use crate::quota::{self, Owner, Quota};
@@ -29,6 +29,9 @@ pub const DEFAULT_SUBVOLUME: u64 = 1;
 
 /// Mode permission bits are masked to this range.
 const PERMISSION_MASK: u32 = 0o7777;
+
+/// Linux's `PATH_MAX`: a symbolic link's target may be up to this many bytes, less the NUL.
+const PATH_MAX: usize = 4096;
 
 /// Free blocks a write keeps in reserve for its inode update (a few tree nodes).
 const WRITE_RESERVE: u64 = 16;
@@ -104,10 +107,25 @@ impl<D: BlockDevice> Volume<D> {
     pub fn set_mode(&mut self, ino: u64, permissions: u32, now: u64) -> Result<()> {
         let mut node = self.existing(ino)?;
         Self::ensure_mutable(&node)?;
+        let requested = permissions & PERMISSION_MASK;
         if self.cred.uid != 0 && self.cred.uid != node.uid {
-            return Err(Error::PermissionDenied);
+            // Linux reports a chmod by a non-owner as EPERM, not EACCES. The one exception is
+            // clearing set-user-ID and set-group-ID by a writer: Linux does this itself when a
+            // non-owner writes to such a file, and the kernel then asks the driver to do it.
+            let old = node.mode & PERMISSION_MASK;
+            let privilege_bits = S_ISUID | S_ISGID;
+            let only_clears_privileges = requested & !privilege_bits == old & !privilege_bits
+                && requested & privilege_bits != old & privilege_bits;
+            if !(only_clears_privileges && self.check(&node, permissions::WRITE).is_ok()) {
+                return Err(Error::NotPermitted);
+            }
         }
-        node.mode = (node.mode & S_IFMT) | (permissions & PERMISSION_MASK);
+        node.mode = (node.mode & S_IFMT) | requested;
+        // Linux clears set-group-ID when a caller who is not a member of the file's group
+        // changes the mode, so the bit cannot be used to gain a group.
+        if self.cred.uid != 0 && !self.cred.in_group(node.gid) {
+            node.mode &= !S_ISGID;
+        }
         node.ctime = now;
         if let Some(bytes) = xattr::get(&mut self.store, self.subvolume, ino, acl::ACCESS_XATTR)? {
             let mut entries = acl::decode(&bytes)?;
@@ -125,11 +143,15 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Changes the owner and group of `ino`. Only root may do this.
     pub fn chown(&mut self, ino: u64, uid: u32, gid: u32, now: u64) -> Result<()> {
-        if self.cred.uid != 0 {
-            return Err(Error::PermissionDenied);
-        }
         let mut node = self.existing(ino)?;
         Self::ensure_mutable(&node)?;
+        // A non-root owner may give the file to a group it belongs to, and nothing else.
+        // Linux reports every other chown by a non-root caller as EPERM.
+        if self.cred.uid != 0
+            && !(self.cred.uid == node.uid && uid == node.uid && self.cred.in_group(gid))
+        {
+            return Err(Error::NotPermitted);
+        }
         // The inode's blocks and the one inode move from the old owners to the new ones.
         let before = Self::owners_of(node.uid, node.gid);
         let after = Self::owners_of(uid, gid);
@@ -148,6 +170,14 @@ impl<D: BlockDevice> Volume<D> {
         self.owner_adjust(&gained, node.blocks as i64, 1)?;
         node.uid = uid;
         node.gid = gid;
+        // Linux clears set-user-ID on every chown of a non-directory, and set-group-ID when
+        // the file is group-executable (otherwise it marks mandatory locking).
+        if !node.is_dir() {
+            node.mode &= !S_ISUID;
+            if node.mode & S_IXGRP != 0 {
+                node.mode &= !S_ISGID;
+            }
+        }
         node.ctime = now;
         inode::put(&mut self.store, self.subvolume, &node)
     }
@@ -175,6 +205,51 @@ impl<D: BlockDevice> Volume<D> {
         inode::put(&mut self.store, self.subvolume, &node)
     }
 
+    /// Checks whether the caller may access `ino` as `want` (a mask of [`permissions::READ`],
+    /// [`permissions::WRITE`] and [`permissions::EXECUTE`]). An empty mask only checks that the
+    /// inode exists. This is `access(2)`, and the answer is the same as for each operation.
+    pub fn access(&mut self, ino: u64, want: u32) -> Result<()> {
+        let node = self.existing(ino)?;
+        if want == 0 {
+            return Ok(());
+        }
+        self.check(&node, want)
+    }
+
+    /// Sets the access and modification times to `now`, as `utimensat` does when asked for
+    /// the current time. Unlike explicit times, any caller with write permission may do this,
+    /// not only the owner (Linux returns `EACCES` without write permission, `EPERM` for
+    /// explicit times by a non-owner).
+    pub fn set_times_to_now(&mut self, ino: u64, atime: bool, mtime: bool, now: u64) -> Result<()> {
+        let mut node = self.existing(ino)?;
+        Self::ensure_mutable(&node)?;
+        // The owner may always do this. Anyone else needs write permission.
+        if self.cred.uid != 0 && self.cred.uid != node.uid {
+            self.check(&node, permissions::WRITE)?;
+        }
+        if atime {
+            node.atime = now;
+        }
+        if mtime {
+            node.mtime = now;
+        }
+        node.ctime = now;
+        inode::put(&mut self.store, self.subvolume, &node)
+    }
+
+    /// Refuses to remove or replace `victim` in directory `dir` when `dir` has the sticky bit
+    /// and the caller owns neither the directory nor the entry (Linux returns `EPERM`).
+    fn check_sticky(&self, dir: &Inode, victim: &Inode) -> Result<()> {
+        if dir.mode & S_ISVTX != 0
+            && self.cred.uid != 0
+            && self.cred.uid != dir.uid
+            && self.cred.uid != victim.uid
+        {
+            return Err(Error::NotPermitted);
+        }
+        Ok(())
+    }
+
     /// Sets the access and modification times of `ino`. `None` leaves a time unchanged.
     ///
     /// Only the owner or root may do this. POSIX also lets a writer set the times to the
@@ -188,7 +263,7 @@ impl<D: BlockDevice> Volume<D> {
     ) -> Result<()> {
         let mut node = self.existing(ino)?;
         if self.cred.uid != 0 && self.cred.uid != node.uid {
-            return Err(Error::PermissionDenied);
+            return Err(Error::NotPermitted);
         }
         Self::ensure_mutable(&node)?;
         if let Some(atime) = atime {
@@ -220,6 +295,10 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Finds `name` in directory `parent`.
     pub fn lookup(&mut self, parent: u64, name: &str) -> Result<Option<DirEntry>> {
+        // A name that cannot exist is reported before the directory is searched, as Linux does.
+        if name.len() > directory::MAX_NAME_LEN {
+            return Err(Error::NameTooLong);
+        }
         let dir = self.require_dir(parent)?;
         self.check(&dir, permissions::EXECUTE)?;
         directory::lookup(&mut self.store, self.subvolume, parent, name)
@@ -290,6 +369,23 @@ impl<D: BlockDevice> Volume<D> {
     /// Removes the non-directory `name` from `parent`. When the last link goes away, the
     /// inode and its data blocks are freed.
     pub fn unlink(&mut self, parent: u64, name: &str, now: u64) -> Result<()> {
+        self.unlink_keep_open(parent, name, now, false).map(|_| ())
+    }
+
+    /// Removes the name `name` from `parent`, like [`Volume::unlink`]. If that was the last
+    /// name of a file and `keep` is set, the file is not freed. It stays stored with no names,
+    /// so that open handles can still read and write it, and [`Volume::release_orphan`] frees
+    /// it when the last handle closes. Returns true when the file was kept this way.
+    ///
+    /// A file kept this way is an orphan if the image is checked before that happens, and
+    /// `fsck --repair` would link it into `lost+found`.
+    pub fn unlink_keep_open(
+        &mut self,
+        parent: u64,
+        name: &str,
+        now: u64,
+        keep: bool,
+    ) -> Result<bool> {
         let mut dir = self.require_dir(parent)?;
         self.check(&dir, permissions::WRITE | permissions::EXECUTE)?;
         let entry = self.find(parent, name)?;
@@ -297,6 +393,7 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::IsADirectory);
         }
         let victim = self.existing(entry.inode)?;
+        self.check_sticky(&dir, &victim)?;
         Self::ensure_unlinkable(&victim)?;
         directory::remove(&mut self.store, self.subvolume, parent, name)?;
 
@@ -304,15 +401,27 @@ impl<D: BlockDevice> Volume<D> {
             inode::get(&mut self.store, self.subvolume, entry.inode)?.ok_or(Error::CorruptNode)?;
         target.nlink -= 1;
         target.ctime = now;
-        if target.nlink == 0 {
+        let mut kept = false;
+        if target.nlink == 0 && !keep {
             self.release_inode(entry.inode)?;
         } else {
+            kept = target.nlink == 0;
             inode::put(&mut self.store, self.subvolume, &target)?;
         }
 
         dir.mtime = now;
         dir.ctime = now;
-        inode::put(&mut self.store, self.subvolume, &dir)
+        inode::put(&mut self.store, self.subvolume, &dir)?;
+        Ok(kept)
+    }
+
+    /// Frees a file that [`Volume::unlink_keep_open`] kept, once nothing holds it open. A file
+    /// that still has a name is left alone.
+    pub fn release_orphan(&mut self, ino: u64) -> Result<()> {
+        match inode::get(&mut self.store, self.subvolume, ino)? {
+            Some(node) if node.nlink == 0 && !node.is_dir() => self.release_inode(ino),
+            _ => Ok(()),
+        }
     }
 
     /// Removes the empty directory `name` from `parent`.
@@ -324,6 +433,7 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::NotADirectory);
         }
         let victim = self.existing(entry.inode)?;
+        self.check_sticky(&dir, &victim)?;
         Self::ensure_unlinkable(&victim)?;
         if !directory::list(&mut self.store, self.subvolume, entry.inode)?.is_empty() {
             return Err(Error::DirectoryNotEmpty);
@@ -657,8 +767,24 @@ impl<D: BlockDevice> Volume<D> {
     /// the new end falls inside, so a later extension reads zeros there. Growing only changes
     /// the size: the new range is a hole, and holes read as zeros.
     pub fn truncate(&mut self, ino: u64, size: u64, now: u64) -> Result<()> {
+        self.truncate_checked(ino, size, now, true)
+    }
+
+    /// Sets the size of file `ino` for a caller that already has it open for writing, as
+    /// `ftruncate(2)` does. Linux checks permission when the file is opened, not on each
+    /// truncate, so the mode bits are not checked again. The immutable and append-only rules
+    /// still apply.
+    pub fn truncate_open_file(&mut self, ino: u64, size: u64, now: u64) -> Result<()> {
+        self.truncate_checked(ino, size, now, false)
+    }
+
+    fn truncate_checked(&mut self, ino: u64, size: u64, now: u64, check_mode: bool) -> Result<()> {
         let mut node = self.require_file(ino)?;
-        self.check(&node, permissions::WRITE)?;
+        if check_mode {
+            self.check(&node, permissions::WRITE)?;
+        } else {
+            Self::ensure_mutable(&node)?;
+        }
         if node.flags & FLAG_APPEND_ONLY != 0 {
             return Err(Error::NotPermitted);
         }
@@ -739,8 +865,10 @@ impl<D: BlockDevice> Volume<D> {
     /// returns [`Error::ValueTooLarge`]. The limit is about 190 bytes at 1 KiB blocks.
     pub fn symlink(&mut self, parent: u64, name: &str, target: &str, now: u64) -> Result<u64> {
         directory::validate_name(name)?;
-        if target.len() > self.max_inline() {
-            return Err(Error::ValueTooLarge);
+        // A target up to PATH_MAX - 1 bytes is accepted, as Linux does. A short one is kept in
+        // the inode; a longer one is written as the link's data, in extents.
+        if target.len() > PATH_MAX - 1 {
+            return Err(Error::NameTooLong);
         }
         let mut dir = self.require_dir(parent)?;
         self.check(&dir, permissions::WRITE | permissions::EXECUTE)?;
@@ -753,8 +881,18 @@ impl<D: BlockDevice> Volume<D> {
         node.uid = self.cred.uid;
         node.gid = self.cred.gid;
         node.size = target.len() as u64;
-        node.inline_data = target.as_bytes().to_vec();
+        if target.len() <= self.max_inline() {
+            node.inline_data = target.as_bytes().to_vec();
+        }
         inode::put(&mut self.store, self.subvolume, &node)?;
+        if target.len() > self.max_inline() {
+            // The creator owns the link, and the link's mode grants the owner write, so this
+            // write is always allowed. A failure leaves nothing behind.
+            if let Err(e) = self.write(ino, 0, target.as_bytes(), now) {
+                self.release_inode(ino)?;
+                return Err(e);
+            }
+        }
         directory::add(
             &mut self.store,
             self.subvolume,
@@ -778,7 +916,13 @@ impl<D: BlockDevice> Volume<D> {
         if node.mode & S_IFMT != S_IFLNK {
             return Err(Error::NotASymlink);
         }
-        String::from_utf8(node.inline_data).map_err(|_| Error::CorruptNode)
+        let bytes = if node.inline_data.is_empty() {
+            // A target too long for the inode is stored as the link's data.
+            self.read(ino, 0, node.size as usize)?
+        } else {
+            node.inline_data
+        };
+        String::from_utf8(bytes).map_err(|_| Error::CorruptNode)
     }
 
     /// Adds hard link `name` in `parent` to the existing non-directory inode `target`.
@@ -789,6 +933,10 @@ impl<D: BlockDevice> Volume<D> {
         let mut node = self.existing(target)?;
         if node.is_dir() {
             return Err(Error::IsADirectory);
+        }
+        // A file with no names left (kept open after its last unlink) cannot gain one.
+        if node.nlink == 0 {
+            return Err(Error::NotFound);
         }
         Self::ensure_mutable(&node)?;
         if directory::lookup(&mut self.store, self.subvolume, parent, name)?.is_some() {
@@ -960,7 +1108,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         let is_device = matches!(kind, FileType::CharDevice | FileType::BlockDevice);
         if is_device && self.cred.uid != 0 {
-            return Err(Error::PermissionDenied);
+            return Err(Error::NotPermitted);
         }
         let mut dir = self.require_dir(parent)?;
         self.check(&dir, permissions::WRITE | permissions::EXECUTE)?;
@@ -1067,11 +1215,13 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::InvalidArgument);
         }
         Self::ensure_unlinkable(&moved_node)?;
+        self.check_sticky(&src_parent, &moved_node)?;
 
         let replaced = match existing {
             None => None,
             Some(target) => {
                 let node = self.existing(target.inode)?;
+                self.check_sticky(&dst_parent, &node)?;
                 Self::ensure_unlinkable(&node)?;
                 match (moved_node.is_dir(), node.is_dir()) {
                     (true, false) => return Err(Error::NotADirectory),

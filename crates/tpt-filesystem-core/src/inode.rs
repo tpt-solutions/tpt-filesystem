@@ -42,6 +42,16 @@ pub const S_IFMT: u32 = 0o170_000;
 pub const S_IFREG: u32 = 0o100_000;
 /// Directory type bits.
 pub const S_IFDIR: u32 = 0o040_000;
+/// Set-user-ID bit (mode bits, not the file type).
+pub const S_ISUID: u32 = 0o4000;
+/// Set-group-ID bit.
+pub const S_ISGID: u32 = 0o2000;
+/// Sticky bit: in a directory, only the owner of an entry (or of the directory) may remove
+/// or rename it.
+pub const S_ISVTX: u32 = 0o1000;
+/// Group-execute bit. With S_ISGID set, it marks mandatory locking; chown clears S_ISGID
+/// only when it is set.
+pub const S_IXGRP: u32 = 0o010;
 /// Symbolic link type bits.
 pub const S_IFLNK: u32 = 0o120_000;
 /// Character device type bits.
