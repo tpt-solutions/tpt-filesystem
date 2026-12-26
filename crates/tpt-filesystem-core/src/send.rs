@@ -306,6 +306,16 @@ fn apply_data<D: BlockDevice>(vol: &mut Volume<D>, cur: &mut Cursor, now: u64) -
     let path = cur.string()?;
     let offset = cur.u64()?;
     let bytes = cur.bytes()?;
+    // The data must lie within the image. A sparse file can be larger than its device, but
+    // receive verifies the whole file by reading it, so an offset of petabytes would keep the
+    // receive busy for hours. The bound keeps that work proportional to the image.
+    let capacity = vol.total_blocks().saturating_mul(vol.block_size() as u64);
+    let end = offset
+        .checked_add(bytes.len() as u64)
+        .ok_or(Error::InvalidStream)?;
+    if end > capacity {
+        return Err(Error::InvalidStream);
+    }
     let (ino, _) = resolve(vol, &path)?.ok_or(Error::InvalidStream)?;
     if vol.write(ino, offset, &bytes, now)? != bytes.len() {
         return Err(Error::Io);

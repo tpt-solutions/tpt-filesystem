@@ -339,3 +339,25 @@ fn a_receive_into_an_existing_name_is_refused() {
     assert_eq!(error, Error::AlreadyExists);
     assert!(dev.is_some());
 }
+
+/// Found by fuzzing `receive`: a corrupted data record carried an offset of about 3.6e15. Receive
+/// then read back a file that large, one 64 KiB block at a time, and did not finish. It must
+/// refuse the record at once.
+#[test]
+fn a_data_record_past_the_image_is_refused_quickly() {
+    let stream = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/huge-offset.stream"
+    ))
+    .unwrap();
+    let (sender, outcome) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut input = stream.as_slice();
+        let result = receive(formatted(1 << 20, 1024), "copy", &mut input, NOW);
+        let _ = sender.send(result.map(|_| ()).map_err(|(error, _)| error));
+    });
+    let result = outcome
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("receive did not finish within 30 seconds");
+    assert_eq!(result, Err(Error::InvalidStream));
+}
