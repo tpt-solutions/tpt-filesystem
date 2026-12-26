@@ -147,6 +147,76 @@ pub fn first_data_block_covers_superblock() -> Vc {
     }
 }
 
+fn rem(a: Expr, b: Expr) -> Expr {
+    Expr::Rem(Box::new(a), Box::new(b))
+}
+
+/// `btree::max_value_len(bs)` is `(bs - header - footer) / 3` less the entry overhead, so
+/// three entries of the largest size fit in one node. A leaf that overflows therefore always
+/// splits into halves that each hold at least one whole entry.
+///
+/// The constants are the layout values of `btree.rs`: header `BT_KEYS_START`, footer 8, and
+/// the leaf entry overhead of 16 key bytes plus a 4-byte length. The assumption `q >= overhead`
+/// is the case where the saturating subtraction in `max_value_len` does not clamp to zero.
+pub fn btree_three_max_entries_fit() -> Vc {
+    let q = Expr::Div(
+        Box::new(sub(sub(var("bs"), var("header")), var("footer"))),
+        Box::new(int(3)),
+    );
+    let max_value = sub(q.clone(), var("overhead"));
+    Vc {
+        name: "B-tree: three maximum-size leaf entries fit in one node".into(),
+        vars: ints(&["bs", "header", "footer", "overhead"]),
+        assumptions: vec![
+            le(add(var("header"), var("footer")), var("bs")),
+            le(var("overhead"), q),
+        ],
+        goal: le(
+            add(
+                add(var("header"), var("footer")),
+                mul(int(3), add(var("overhead"), max_value)),
+            ),
+            var("bs"),
+        ),
+    }
+}
+
+/// `write_superblock` writes sequence `next = last + 1` into copy `next % 2`. The copy holding
+/// the last committed sequence `last` is copy `last % 2`. A commit therefore never writes the
+/// copy that `read_newest` falls back to if the commit is torn.
+pub fn commit_leaves_the_last_committed_copy_intact() -> Vc {
+    Vc {
+        name: "superblock: a commit writes the copy the last commit did not use".into(),
+        vars: ints(&["last"]),
+        assumptions: vec![le(int(0), var("last"))],
+        goal: Expr::Not(Box::new(eq(
+            rem(add(var("last"), int(1)), int(2)),
+            rem(var("last"), int(2)),
+        ))),
+    }
+}
+
+/// `checksum::crc32c` handles `len / 8` chunks of eight bytes and then `len % 8` single bytes.
+/// The two parts together cover the input exactly, and the remainder is in `0..8`.
+pub fn crc_chunks_cover_input() -> Vc {
+    Vc {
+        name: "checksum: CRC-32C's eight-byte chunks and tail cover the input exactly".into(),
+        vars: ints(&["len"]),
+        assumptions: vec![le(int(0), var("len"))],
+        goal: Expr::And(vec![
+            eq(
+                add(
+                    mul(int(8), Expr::Div(Box::new(var("len")), Box::new(int(8)))),
+                    rem(var("len"), int(8)),
+                ),
+                var("len"),
+            ),
+            le(int(0), rem(var("len"), int(8))),
+            lt(rem(var("len"), int(8)), int(8)),
+        ]),
+    }
+}
+
 /// Every condition in this crate, in a stable order.
 pub fn all() -> Vec<Vc> {
     vec![
@@ -154,5 +224,8 @@ pub fn all() -> Vec<Vc> {
         free_merge(),
         accepted_extent_in_data_area(),
         first_data_block_covers_superblock(),
+        btree_three_max_entries_fit(),
+        commit_leaves_the_last_committed_copy_intact(),
+        crc_chunks_cover_input(),
     ]
 }
