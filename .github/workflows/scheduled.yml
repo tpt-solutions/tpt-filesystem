@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Long-running checks, kept out of ci.yml so they do not run on every push: the stability
+# churn test (TODO Phase 7) and the throughput comparison (TODO Phase 4). Runs weekly, and
+# on demand from the Actions tab.
+name: Scheduled checks
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  stability:
+    name: Long-running churn (30 minutes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Churn files and snapshots over many remounts
+        run: |
+          TPT_STABILITY_SECONDS=1800 cargo test --release \
+            -p tpt-filesystem-core --test stability -- --ignored --nocapture
+
+  perf:
+    name: Throughput against the baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the bench suite
+        run: cargo build --release -p tpt-filesystem-bench
+      # Fails if any throughput falls below half of docs/perf-baseline.txt. Until that file
+      # is committed, the numbers are recorded and nothing is compared.
+      - name: Run the bench and compare
+        run: bash scripts/perf-check.sh target/release/tpt-filesystem-bench docs/perf-baseline.txt 0.5
