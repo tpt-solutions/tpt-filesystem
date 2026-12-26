@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `tpt-filesystem-fuse`: mounts a tpt-filesystem image.
 //!
-//! Usage: `tpt-filesystem-fuse [--allow-other] [--no-verify] IMAGE MOUNTPOINT`
+//! Usage: `tpt-filesystem-fuse [-o OPTIONS] [--allow-other] [--no-verify] [--read-only] IMAGE MOUNTPOINT`
 //!
 //! The mount runs in the foreground until it is unmounted (`fusermount -u MOUNTPOINT`, or
 //! `umount MOUNTPOINT` as root). Unmounting syncs the volume before the image is released.
@@ -9,6 +9,11 @@
 //!
 //! `--allow-other` lets users other than the mounting one use the mount. The filesystem then
 //! enforces its own permissions, as usual. Without it the kernel refuses other users outright.
+//!
+//! `--read-only` (or `-o ro`) mounts the filesystem read-only: the kernel refuses every change
+//! with `EROFS`. Orphaned files are then left for a read-write mount to release. `-o` takes a
+//! comma-separated list of `allow_other`, `no_verify`, `ro` and `rw`, which are the same as the
+//! flags above. Later options override earlier ones, so `-o ro,rw` is read-write.
 //!
 //! By default the mount verifies every data checksum before it serves anything, and prints
 //! each damaged block to stderr. The mount still proceeds, so the damage can be read around
@@ -24,7 +29,7 @@ fn main() -> ExitCode {
 
     use tpt_filesystem_core::block::FileDevice;
     use tpt_filesystem_core::volume::Volume;
-    use tpt_filesystem_fuse::mount::mount_and_serve;
+    use tpt_filesystem_fuse::mount::{MountOptions, mount_and_serve};
     use tpt_filesystem_fuse::server::Server;
 
     fn clock() -> u64 {
@@ -34,23 +39,48 @@ fn main() -> ExitCode {
             .unwrap_or(0)
     }
 
-    const USAGE: &str = "usage: tpt-filesystem-fuse [--allow-other] [--no-verify] IMAGE MOUNTPOINT";
+    const USAGE: &str = "usage: tpt-filesystem-fuse [-o OPTIONS] [--allow-other] [--no-verify] [--read-only] IMAGE MOUNTPOINT
+  OPTIONS: comma-separated allow_other, no_verify, ro, rw";
     /// How many damaged blocks to list on stderr at mount; the rest are counted.
     const LISTED_ERRORS: usize = 10;
 
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let mut allow_other = false;
+    let mut options = MountOptions::default();
     let mut verify = true;
-    while let Some(flag) = args.first().filter(|a| a.starts_with("--")).cloned() {
+    while let Some(flag) = args
+        .first()
+        .filter(|a| a.starts_with("--") || a.as_str() == "-o")
+        .cloned()
+    {
+        args.remove(0);
         match flag.as_str() {
-            "--allow-other" => allow_other = true,
+            "--allow-other" => options.allow_other = true,
             "--no-verify" => verify = false,
+            "--read-only" => options.read_only = true,
+            "-o" => {
+                let Some(list) = args.first().cloned() else {
+                    eprintln!("{USAGE}");
+                    return ExitCode::FAILURE;
+                };
+                args.remove(0);
+                for option in list.split(',').filter(|o| !o.is_empty()) {
+                    match option {
+                        "allow_other" => options.allow_other = true,
+                        "no_verify" => verify = false,
+                        "ro" => options.read_only = true,
+                        "rw" => options.read_only = false,
+                        other => {
+                            eprintln!("unknown mount option {other}\n{USAGE}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            }
             _ => {
                 eprintln!("{USAGE}");
                 return ExitCode::FAILURE;
             }
         }
-        args.remove(0);
     }
     let [image, mountpoint] = args.as_slice() else {
         eprintln!("{USAGE}");
@@ -87,14 +117,17 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Files unlinked while open before the last shutdown have no holder now: free them.
-    if let Err(e) = vol.recover_orphans() {
+    // Files unlinked while open before the last shutdown have no holder now: free them. That
+    // writes, so a read-only mount leaves them for a read-write one.
+    if !options.read_only
+        && let Err(e) = vol.recover_orphans()
+    {
         eprintln!("cannot release orphaned files in {image}: {e}");
         return ExitCode::FAILURE;
     }
 
     let mut server = Server::new(vol, clock);
-    match mount_and_serve(&mut server, Path::new(mountpoint), allow_other) {
+    match mount_and_serve(&mut server, Path::new(mountpoint), options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("mount failed: {e}");

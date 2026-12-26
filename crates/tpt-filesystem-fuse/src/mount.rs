@@ -19,6 +19,7 @@ use tpt_filesystem_core::block::BlockDevice;
 use crate::protocol::MAX_WRITE;
 use crate::server::Server;
 
+const MS_RDONLY: c_ulong = 1;
 const MS_NOSUID: c_ulong = 2;
 const MS_NODEV: c_ulong = 4;
 /// `ENODEV`: reading the connection after the filesystem is unmounted.
@@ -38,6 +39,16 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+/// How the filesystem is mounted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MountOptions {
+    /// Let users other than the mounting one use the mount (`allow_other`).
+    pub allow_other: bool,
+    /// Mount read-only (`MS_RDONLY`). The kernel then refuses every change with `EROFS`
+    /// before it reaches the driver.
+    pub read_only: bool,
+}
+
 /// Mounts the filesystem at `mountpoint` and serves it until it is unmounted.
 ///
 /// Without `allow_other`, the kernel refuses every caller except the one that mounted, with
@@ -51,7 +62,7 @@ unsafe extern "C" {
 pub fn mount_and_serve<D: BlockDevice>(
     server: &mut Server<D>,
     mountpoint: &Path,
-    allow_other: bool,
+    options: MountOptions,
 ) -> io::Result<()> {
     let mut connection = OpenOptions::new()
         .read(true)
@@ -59,26 +70,30 @@ pub fn mount_and_serve<D: BlockDevice>(
         .open("/dev/fuse")?;
     let owner = fs::metadata(mountpoint)?;
     // Only root may pass allow_other, so the opt-in flag needs root, as mounting does.
-    let mut options = format!(
+    let mut mount_data = format!(
         "fd={},rootmode={},user_id={},group_id={},default_permissions",
         connection.as_raw_fd(),
         ROOT_MODE,
         owner.uid(),
         owner.gid()
     );
-    if allow_other {
-        options.push_str(",allow_other");
+    if options.allow_other {
+        mount_data.push_str(",allow_other");
     }
-    mount_fuse(mountpoint, &options)?;
+    let mut flags = MS_NOSUID | MS_NODEV;
+    if options.read_only {
+        flags |= MS_RDONLY;
+    }
+    mount_fuse(mountpoint, &mount_data, flags)?;
     serve(server, &mut connection)
 }
 
-fn mount_fuse(mountpoint: &Path, options: &str) -> io::Result<()> {
+fn mount_fuse(mountpoint: &Path, data_options: &str, flags: c_ulong) -> io::Result<()> {
     let to_c = |bytes: &[u8]| CString::new(bytes).map_err(|e| io::Error::other(e.to_string()));
     let source = to_c(b"tpt-filesystem")?;
     let target = to_c(mountpoint.as_os_str().as_bytes())?;
     let fstype = to_c(b"fuse")?;
-    let data = to_c(options.as_bytes())?;
+    let data = to_c(data_options.as_bytes())?;
     // SAFETY: every pointer refers to a live, NUL-terminated CString that outlives the call.
     // The kernel reads them and does not keep them.
     let rc = unsafe {
@@ -86,7 +101,7 @@ fn mount_fuse(mountpoint: &Path, options: &str) -> io::Result<()> {
             source.as_ptr(),
             target.as_ptr(),
             fstype.as_ptr(),
-            MS_NOSUID | MS_NODEV,
+            flags,
             data.as_ptr().cast(),
         )
     };
