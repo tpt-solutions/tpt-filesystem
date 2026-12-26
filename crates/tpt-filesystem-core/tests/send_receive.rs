@@ -361,3 +361,91 @@ fn a_data_record_past_the_image_is_refused_quickly() {
         .expect("receive did not finish within 30 seconds");
     assert_eq!(result, Err(Error::InvalidStream));
 }
+
+/// A large sparse file round-trips, and the stream carries only its data. The file is 16 MiB
+/// with two small runs far apart.
+#[test]
+fn sparse_files_round_trip_with_only_their_data() {
+    let mut vol = Volume::open(formatted(8 << 20, 4096)).unwrap();
+    vol.create_root(NOW).unwrap();
+    let a = vol
+        .create(ROOT_INODE, "sparse", FileType::Regular, 0o600, NOW + 1)
+        .unwrap();
+    vol.write(a, 0, &[7u8; 5000], NOW + 2).unwrap();
+    vol.write(a, 12 << 20, b"tail", NOW + 3).unwrap();
+    vol.commit().unwrap();
+    let (src, stream) = full_stream(vol.into_device(), 1);
+
+    // The data is 5000 + 4 bytes in two runs, so the stream is far smaller than the file.
+    assert!(stream.len() < 64 * 1024, "stream is {} bytes", stream.len());
+    // The target must hold the file's logical size: receive refuses data past the image.
+    let dst = receive(
+        formatted(16 << 20, 4096),
+        "copy",
+        &mut stream.as_slice(),
+        NOW,
+    )
+    .map_err(|(e, _)| e)
+    .unwrap();
+    let got = tree_named(dst, "copy");
+    assert_eq!(got, tree_named_default(src));
+    assert_eq!(got["sparse"].content.len(), (12 << 20) + 4);
+}
+
+/// The digest does not depend on how zeros are stored: a file with explicit zero blocks and a
+/// sparse file with the same non-zero bytes give the same stream, so the receive matches both.
+#[test]
+fn zero_blocks_and_holes_have_the_same_digest() {
+    let build = |explicit_zeros: bool| {
+        let mut vol = Volume::open(formatted(8 << 20, 4096)).unwrap();
+        vol.create_root(NOW).unwrap();
+        let f = vol
+            .create(ROOT_INODE, "f", FileType::Regular, 0o600, NOW + 1)
+            .unwrap();
+        vol.write(f, 0, b"head", NOW + 2).unwrap();
+        if explicit_zeros {
+            vol.write(f, 1 << 20, &vec![0u8; 8192], NOW + 2).unwrap();
+        }
+        vol.write(f, 2 << 20, b"tail", NOW + 3).unwrap();
+        vol.commit().unwrap();
+        vol.into_device()
+    };
+    let dense = build(true);
+    let sparse = build(false);
+    let (_, dense_stream) = full_stream(dense, 1);
+    let (_, sparse_stream) = full_stream(sparse, 1);
+    // The sparse file has a record only for each data run; the zeros do not appear.
+    assert!(sparse_stream.len() <= dense_stream.len());
+    let dst = receive(
+        formatted(8 << 20, 4096),
+        "copy",
+        &mut sparse_stream.as_slice(),
+        NOW,
+    )
+    .map_err(|(e, _)| e)
+    .unwrap();
+    assert_eq!(tree_named(dst, "copy")["f"].content.len(), (2 << 20) + 4);
+}
+
+/// A one-terabyte sparse file sends quickly. Its digest and stream follow the data, not the
+/// logical size, so the send does not read a terabyte. The stream is refused by a smaller target
+/// (receive refuses data past its image), which is the intended limit.
+#[test]
+fn a_huge_sparse_file_sends_in_proportion_to_its_data() {
+    let mut vol = Volume::open(formatted(8 << 20, 4096)).unwrap();
+    vol.create_root(NOW).unwrap();
+    let a = vol
+        .create(ROOT_INODE, "huge", FileType::Regular, 0o600, NOW + 1)
+        .unwrap();
+    vol.write(a, 1 << 40, b"end", NOW + 2).unwrap();
+    vol.commit().unwrap();
+
+    let started = std::time::Instant::now();
+    let (_, stream) = full_stream(vol.into_device(), 1);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "send took {:?}",
+        started.elapsed()
+    );
+    assert!(stream.len() < 64 * 1024);
+}

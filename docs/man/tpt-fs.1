@@ -47,7 +47,8 @@ filesystem. Shrinking is not supported.
 \fBsend\fR writes a subvolume to standard output as a stream. With \fB\-\-base\fR, it writes only the
 changes since that snapshot. \fBreceive\fR reads a stream from standard input into a new writable
 subvolume. A failed receive removes its partial subvolume. An incremental stream needs the base
-on the receiving image, with the same contents.
+on the receiving image, with the same contents. Receive refuses data past the end of the image,
+so the target must be at least as large as the end of the furthest data in the stream.
 .SS Defragmentation
 \fBdefrag\fR moves each file split into several runs into one consecutive run of free blocks,
 when a free run that long exists. Contents do not change.

@@ -30,8 +30,8 @@ sit on the same API.
 Supporting modules: `checksum.rs` (CRC-32C, SHA-256), `layout.rs` (on-disk field accessors,
 explicit little-endian), `permissions.rs`, `quota.rs`, `subvolume.rs`, `refcount.rs`
 (reachability walks), `scrub.rs` and `fsck.rs` (checkers), `mkfs.rs` (formatting),
-`cache.rs` (LRU block cache), `send.rs` (path-based send and receive streams, with a digest
-check on receive), `error.rs`.
+`cache.rs` (LRU block cache), `send.rs` (path-based send and receive streams; the digest covers
+non-zero 4 KiB chunks and the size, and a receive checks it), `error.rs`.
 
 ## On-disk structure
 

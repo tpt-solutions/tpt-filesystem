@@ -143,6 +143,12 @@ Two methods work today.
   sockets are refused. Inode numbers are not kept, and a hard link becomes two copies of its
   data. Keep the stream file itself safe, since it is not encrypted.
 
+  The digest covers the non-zero 4 KiB chunks of each file and its size, so holes and zero
+  blocks do not change it, and sending a sparse file takes time in proportion to its data.
+  Receive refuses any data that lies past the end of the target image, so a sparse file
+  larger than the target cannot be received. Streams made before this digest change do not
+  verify.
+
 - **Image copy.** Copy the image file while it is not mounted, then verify the copy with
   `tpt-filesystem-scrub`. Copy the file atomically (to a new name, then rename) and keep at
   least one older copy. Copies are only as good as the last `sync` or `commit` before they

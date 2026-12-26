@@ -414,18 +414,83 @@ fn describe<D: BlockDevice>(vol: &mut Volume<D>, ino: u64) -> Result<Entry> {
     Ok(entry)
 }
 
-fn digest_file<D: BlockDevice>(vol: &mut Volume<D>, ino: u64, size: u64) -> Result<[u8; 32]> {
-    let mut hasher = Sha256::new();
-    let mut offset = 0u64;
-    while offset < size {
-        let want = CHUNK.min((size - offset) as usize);
-        let bytes = vol.read(ino, offset, want)?;
+/// Granularity of the file digest and of data records. The chunks are fixed in bytes, not in
+/// blocks, so two images with different block sizes agree on a file.
+const SPARSE_CHUNK: u64 = 4096;
+/// How many chunks one read covers.
+const READ_CHUNKS: u64 = 16;
+
+/// Calls `visit` for each chunk of the file that carries its contents, in ascending order: every
+/// non-zero chunk, and the chunk holding the last byte even when it is zero, so the receiver
+/// learns the size. A hole, or a zero chunk, is not visited. The walk follows the file's data
+/// runs, so its work grows with the data, not with the logical size.
+fn for_each_chunk<D: BlockDevice>(
+    vol: &mut Volume<D>,
+    ino: u64,
+    size: u64,
+    mut visit: impl FnMut(u64, &[u8]) -> Result<()>,
+) -> Result<()> {
+    if size == 0 {
+        return Ok(());
+    }
+    let last = (size - 1) / SPARSE_CHUNK;
+    // The first chunk index not yet visited.
+    let mut next = 0u64;
+    let mut pos = 0u64;
+    while pos < size {
+        let Some(data) = vol.seek_data(ino, pos)? else {
+            break;
+        };
+        if data >= size {
+            break;
+        }
+        let hole = vol.seek_hole(ino, data)?.unwrap_or(size).min(size);
+        // Always move forward, even if the file reports a hole at its first data byte.
+        pos = hole.max(data + 1);
+        let end = hole.div_ceil(SPARSE_CHUNK);
+        let mut index = (data / SPARSE_CHUNK).max(next);
+        while index < end {
+            let count = READ_CHUNKS.min(end - index);
+            let start = index * SPARSE_CHUNK;
+            let len = (count * SPARSE_CHUNK).min(size - start);
+            let bytes = vol.read(ino, start, len as usize)?;
+            if bytes.is_empty() {
+                return Err(Error::CorruptNode);
+            }
+            for (i, chunk) in bytes.chunks(SPARSE_CHUNK as usize).enumerate() {
+                let c = index + i as u64;
+                if c == last || chunk.iter().any(|&b| b != 0) {
+                    visit(c * SPARSE_CHUNK, chunk)?;
+                }
+                next = c + 1;
+            }
+            index += count;
+        }
+    }
+    if next <= last {
+        // The last chunk lies past every data run.
+        let start = last * SPARSE_CHUNK;
+        let bytes = vol.read(ino, start, (size - start) as usize)?;
         if bytes.is_empty() {
             return Err(Error::CorruptNode);
         }
-        hasher.update(&bytes);
-        offset += bytes.len() as u64;
+        visit(start, &bytes)?;
     }
+    Ok(())
+}
+
+/// Digest of a regular file's contents: its size, then each visited chunk with its offset and
+/// length. Holes and zero chunks are not hashed, so a sparse file and a dense one with the same
+/// non-zero contents have the same digest.
+fn digest_file<D: BlockDevice>(vol: &mut Volume<D>, ino: u64, size: u64) -> Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    hasher.update(size.to_le_bytes());
+    for_each_chunk(vol, ino, size, |offset, bytes| {
+        hasher.update(offset.to_le_bytes());
+        hasher.update((bytes.len() as u32).to_le_bytes());
+        hasher.update(bytes);
+        Ok(())
+    })?;
     Ok(hasher.finalize().into())
 }
 
@@ -540,7 +605,9 @@ fn write_stream<D: BlockDevice, W: Write>(
     put_record(out, REC_END, &manifest_digest(current)?)
 }
 
-/// Sends the contents of the regular file at `path` as data records.
+/// Sends the contents of the regular file at `path` as data records. Only the chunks
+/// `for_each_chunk` visits are sent; the receiver leaves the rest as holes. Contiguous chunks
+/// share a record, up to `CHUNK` bytes.
 fn send_data<D: BlockDevice, W: Write>(
     vol: &mut Volume<D>,
     out: &mut W,
@@ -548,20 +615,32 @@ fn send_data<D: BlockDevice, W: Write>(
     size: u64,
 ) -> Result<()> {
     let (ino, _) = resolve(vol, path)?.ok_or(Error::NotFound)?;
-    let mut offset = 0u64;
-    while offset < size {
-        let bytes = vol.read(ino, offset, CHUNK)?;
-        if bytes.is_empty() {
-            return Err(Error::CorruptNode);
+    let mut run_start = 0u64;
+    let mut run: Vec<u8> = Vec::new();
+    for_each_chunk(vol, ino, size, |offset, bytes| {
+        let contiguous = offset == run_start + run.len() as u64;
+        if !run.is_empty() && (!contiguous || run.len() + bytes.len() > CHUNK) {
+            put_data_record(out, path, run_start, &run)?;
+            run.clear();
         }
-        let mut payload = Vec::new();
-        put_str(&mut payload, path)?;
-        put_u64(&mut payload, offset);
-        put_bytes(&mut payload, &bytes)?;
-        put_record(out, REC_DATA, &payload)?;
-        offset += bytes.len() as u64;
+        if run.is_empty() {
+            run_start = offset;
+        }
+        run.extend_from_slice(bytes);
+        Ok(())
+    })?;
+    if !run.is_empty() {
+        put_data_record(out, path, run_start, &run)?;
     }
     Ok(())
+}
+
+fn put_data_record<W: Write>(out: &mut W, path: &str, offset: u64, bytes: &[u8]) -> Result<()> {
+    let mut payload = Vec::new();
+    put_str(&mut payload, path)?;
+    put_u64(&mut payload, offset);
+    put_bytes(&mut payload, bytes)?;
+    put_record(out, REC_DATA, &payload)
 }
 
 fn put_entry<W: Write>(out: &mut W, path: &str, entry: &Entry) -> Result<()> {
