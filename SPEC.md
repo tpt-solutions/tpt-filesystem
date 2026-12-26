@@ -513,6 +513,10 @@ Additional CI: build + test on Linux/macOS/Windows, `cargo fmt --check`, `cargo 
 6. Usable: good documentation, clear errors, helpful tools.
 7. Adopted in real-world deployments.
 
+Each criterion needs a measurable definition, with the check that decides it, the evidence and
+the gap. These are in [docs/SUCCESS_CRITERIA.md](docs/SUCCESS_CRITERIA.md). Its thresholds are
+proposals for owner review.
+
 ## Appendix A: Changes from v1.0
 
 | # | Change | Reason |

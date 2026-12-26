@@ -24,8 +24,8 @@ Status key: `[x]` done · `[ ]` open · *(publishing)* excluded from this pass �
 - Concurrency: keep the single writer behind `SharedVolume`. Add finer locking only if a profile shows the lock is the bottleneck.
 - Linux kernel module: deferred until the userspace driver is proven on real workloads. Get a legal read on the MIT/GPL boundary before starting.
 - Offline shrink: not built. Grow works. The intent log stays linear (B13), documented as a deviation.
-- Performance baseline: record it from three or more scheduled runs on `ubuntu-latest`, commit the median, keep the 50% tolerance. *(pending: needs CI runs)*
-- Success criteria: replace the open-ended parity targets with a named workload list and thresholds, measured against ext4 on one host. *(pending: to be written)*
+- Performance baseline: record it from three or more scheduled runs on `ubuntu-latest`, commit the median, keep the 50% tolerance. `scripts/perf-median.sh` computes the median; the scheduled workflow has a `perf` option that skips the 30-minute churn test. *(pending: needs three CI runs)*
+- Success criteria: replace the open-ended parity targets with a named workload list and thresholds, measured against ext4 on one host. Drafted in `docs/SUCCESS_CRITERIA.md`. *(pending owner review of the thresholds)*
 - Smaller choices: keep `..` naming the directory until format v2; keep owner quotas per subvolume; move the shared `fsck`/`scrub` logic into the core at the next refactor.
 
 ## Phase 0 – Project setup & legal
