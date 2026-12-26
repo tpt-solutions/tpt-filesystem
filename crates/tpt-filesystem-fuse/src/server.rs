@@ -10,9 +10,9 @@ use alloc::vec::Vec;
 
 use tpt_filesystem_core::Error;
 use tpt_filesystem_core::block::BlockDevice;
-use tpt_filesystem_core::inode::FileType as CoreType;
-use tpt_filesystem_core::layout::{get_u32, put_u32};
-use tpt_filesystem_core::permissions::Credentials;
+use tpt_filesystem_core::inode::{self, FileType as CoreType};
+use tpt_filesystem_core::layout::put_u32;
+use tpt_filesystem_core::permissions::{self, Credentials};
 use tpt_filesystem_core::volume::Volume;
 
 use crate::attr::{self, Kind, NodeAttr, to_core, to_fuse};
@@ -28,49 +28,21 @@ const IOCTL_OUT_LEN: usize = 16;
 /// `FS_IOC_GETFLAGS` and `FS_IOC_SETFLAGS`, without their size bits.
 const FS_IOC_GETFLAGS: u32 = 0x6601;
 const FS_IOC_SETFLAGS: u32 = 0x6602;
-/// `FS_IOC_FSGETXATTR` and `FS_IOC_FSSETXATTR`, without their size bits. These are the newer
-/// interface that current `lsattr` and `chattr` use.
-const FS_IOC_FSGETXATTR: u32 = 0x581f;
+/// `FS_IOC_FSGETXATTR` and `FS_IOC_FSSETXATTR` (`lsattr` and `chattr` use these in newer
+/// e2fsprogs), without their size bits.
+const FS_IOC_FSGETXATTR: u32 = 0x581F;
 const FS_IOC_FSSETXATTR: u32 = 0x5820;
-/// Bytes in a `struct fsxattr`.
-const FSX_LEN: usize = 28;
-/// `FS_XFLAG_*` bits in `fsx_xflags`, and the inode flags they stand for.
-const FS_XFLAG_IMMUTABLE: u32 = 0x8;
-const FS_XFLAG_APPEND: u32 = 0x10;
-const FS_XFLAG_NODUMP: u32 = 0x80;
-const XFLAG_MAP: [(u32, u32); 3] = [
-    (
-        FS_XFLAG_IMMUTABLE,
-        tpt_filesystem_core::inode::FLAG_IMMUTABLE,
-    ),
-    (
-        FS_XFLAG_APPEND,
-        tpt_filesystem_core::inode::FLAG_APPEND_ONLY,
-    ),
-    (FS_XFLAG_NODUMP, tpt_filesystem_core::inode::FLAG_NODUMP),
-];
-
-/// The `FS_XFLAG_*` bits that stand for the inode flags `flags`.
-fn to_xflags(flags: u32) -> u32 {
-    XFLAG_MAP
-        .iter()
-        .filter(|(_, flag)| flags & flag != 0)
-        .fold(0, |acc, (xflag, _)| acc | xflag)
-}
-
-/// The inode flags that the `FS_XFLAG_*` bits `xflags` stand for, or `None` if `xflags` has a
-/// bit this build does not know.
-fn from_xflags(xflags: u32) -> Option<u32> {
-    if xflags & !XFLAG_MAP.iter().fold(0, |acc, (x, _)| acc | x) != 0 {
-        return None;
-    }
-    Some(
-        XFLAG_MAP
-            .iter()
-            .filter(|(xflag, _)| xflags & xflag != 0)
-            .fold(0, |acc, (_, flag)| acc | flag),
-    )
-}
+/// `sizeof(struct fsxattr)`.
+const FSXATTR_LEN: usize = 28;
+/// `FS_XFLAG_*` bits used by `struct fsxattr`.
+const FS_XFLAG_IMMUTABLE: u32 = 0x0000_0008;
+const FS_XFLAG_APPEND: u32 = 0x0000_0010;
+const FS_XFLAG_NODUMP: u32 = 0x0000_0080;
+/// Every `FS_XFLAG_*` bit this filesystem stores.
+const KNOWN_XFLAGS: u32 = FS_XFLAG_IMMUTABLE | FS_XFLAG_APPEND | FS_XFLAG_NODUMP;
+/// `whence` values for `lseek` that the kernel passes to the driver (`<unistd.h>` values).
+const SEEK_DATA: u32 = 3;
+const SEEK_HOLE: u32 = 4;
 
 fn core<T>(result: tpt_filesystem_core::Result<T>) -> Result<T, i32> {
     result.map_err(errno::of)
@@ -155,8 +127,22 @@ impl<D: BlockDevice> Server<D> {
                 self.entry(entry.inode)
             }
             op::GETATTR => self.attr_out(ino),
-            op::SETATTR => self.setattr(ino, body, now),
+            op::SETATTR => self.setattr(ino, body, now, (h.uid, h.gid)),
             op::IOCTL => self.ioctl(ino, body, now),
+            op::LSEEK => {
+                let offset = arg_u64(body, 8)?;
+                if (offset as i64) < 0 {
+                    return Err(errno::EINVAL);
+                }
+                let whence = arg_u32(body, 16)?;
+                let found = match whence {
+                    SEEK_DATA => core(self.vol.seek_data(ino, offset))?,
+                    SEEK_HOLE => core(self.vol.seek_hole(ino, offset))?,
+                    _ => return Err(errno::EINVAL),
+                };
+                let pos = found.ok_or(errno::ENXIO)?;
+                Ok(pos.to_le_bytes().to_vec())
+            }
             op::READLINK => Ok(core(self.vol.readlink(ino))?.into_bytes()),
             op::SYMLINK => {
                 let (name, rest) = text(body)?;
@@ -192,6 +178,7 @@ impl<D: BlockDevice> Server<D> {
             }
             op::UNLINK => {
                 let (name, _) = text(body)?;
+                // A file held open (see OPEN) keeps its data until RELEASE.
                 core(self.vol.unlink(ino, name, now))?;
                 Ok(Vec::new())
             }
@@ -297,9 +284,21 @@ impl<D: BlockDevice> Server<D> {
                 }
             }
             op::ACCESS => {
-                // Each operation checks permissions as the caller, so access only needs the
-                // inode to exist.
-                core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?;
+                // The mask is R_OK (4), W_OK (2) and X_OK (1), as in access(2). Zero only checks
+                // that the inode exists. The kernel asks here for each permission check on this
+                // mount, because permissions are enforced by the filesystem.
+                let mask = arg_u32(body, 0)?;
+                let mut want = 0;
+                if mask & 4 != 0 {
+                    want |= permissions::READ;
+                }
+                if mask & 2 != 0 {
+                    want |= permissions::WRITE;
+                }
+                if mask & 1 != 0 {
+                    want |= permissions::EXECUTE;
+                }
+                core(self.vol.access(ino, want))?;
                 Ok(Vec::new())
             }
             op::CREATE => {
@@ -344,28 +343,44 @@ impl<D: BlockDevice> Server<D> {
         Ok(p::attr_out_bytes(&a, self.block_size as u32).to_vec())
     }
 
-    fn setattr(&mut self, ino: u64, body: &[u8], now: u64) -> Res {
+    fn setattr(&mut self, ino: u64, body: &[u8], now: u64, caller: (u32, u32)) -> Res {
         let valid = arg_u32(body, 0)?;
         let node = core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?;
         if valid & setattr::SIZE != 0 {
             let size = arg_u64(body, 16)?;
-            core(self.vol.truncate(ino, size, now))?;
+            // With a file handle (ftruncate), permission was checked when the file was opened.
+            if valid & setattr::FH != 0 {
+                core(self.vol.truncate_open_file(ino, size, now))?;
+            } else {
+                core(self.vol.truncate(ino, size, now))?;
+            }
         }
         if valid & setattr::MODE != 0 {
             let mode = arg_u32(body, 68)?;
             core(self.vol.set_mode(ino, mode & 0o7777, now))?;
         }
-        let time_bits = setattr::ATIME | setattr::MTIME | setattr::ATIME_NOW | setattr::MTIME_NOW;
-        if valid & time_bits != 0 {
-            let atime = (valid & setattr::ATIME != 0)
-                .then(|| time_ns(body, 32, 56))
-                .transpose()?;
-            let mtime = (valid & setattr::MTIME != 0)
-                .then(|| time_ns(body, 40, 60))
-                .transpose()?;
-            let atime = atime.or((valid & setattr::ATIME_NOW != 0).then_some(now));
-            let mtime = mtime.or((valid & setattr::MTIME_NOW != 0).then_some(now));
+        // A time is explicit when its ATIME/MTIME bit is set without the _NOW bit. Explicit
+        // times are the owner's to set. "Now" needs only write permission, as UTIME_NOW does.
+        let explicit_atime = valid & setattr::ATIME != 0 && valid & setattr::ATIME_NOW == 0;
+        let explicit_mtime = valid & setattr::MTIME != 0 && valid & setattr::MTIME_NOW == 0;
+        if explicit_atime || explicit_mtime {
+            let atime = if explicit_atime {
+                Some(time_ns(body, 32, 56)?)
+            } else {
+                (valid & setattr::ATIME_NOW != 0).then_some(now)
+            };
+            let mtime = if explicit_mtime {
+                Some(time_ns(body, 40, 60)?)
+            } else {
+                (valid & setattr::MTIME_NOW != 0).then_some(now)
+            };
             core(self.vol.set_times(ino, atime, mtime, now))?;
+        } else {
+            let atime = valid & setattr::ATIME_NOW != 0;
+            let mtime = valid & setattr::MTIME_NOW != 0;
+            if atime || mtime {
+                core(self.vol.set_times_to_now(ino, atime, mtime, now))?;
+            }
         }
         if valid & (setattr::UID | setattr::GID) != 0 {
             let uid = if valid & setattr::UID != 0 {
@@ -378,17 +393,23 @@ impl<D: BlockDevice> Server<D> {
             } else {
                 node.gid
             };
+            // The kernel has already checked that a caller may give the file to this group
+            // (default_permissions). The driver cannot see the caller's supplementary groups,
+            // so the group is taken as the caller's for this one change.
+            if valid & setattr::GID != 0 {
+                let groups = [gid];
+                if let Ok(creds) = Credentials::new(caller.0, caller.1).with_groups(&groups) {
+                    self.vol.set_credentials(creds);
+                }
+            }
             core(self.vol.chown(ino, uid, gid, now))?;
         }
         self.attr_out(ino)
     }
 
-    /// The attribute-flag ioctls: FS_IOC_FSGETXATTR and FS_IOC_FSSETXATTR, which current lsattr
-    /// and chattr use, and the older FS_IOC_GETFLAGS and FS_IOC_SETFLAGS. The flags fit in 32
-    /// bits, but the argument may be a `long`, so the kernel's sizes
-    /// decide how many bytes move. The kernel passed 4 bytes in a test on Linux 6.18 (see
-    /// `in_size` and `out_size` below), so the reply and the input use the smaller of the
-    /// kernel's size and 8.
+    /// The attribute-flag ioctls, FS_IOC_GETFLAGS and FS_IOC_SETFLAGS, which lsattr and chattr
+    /// use. Their argument is a `long`: 8 bytes on 64-bit Linux and 4 on 32-bit, and the
+    /// command number carries that size, so both widths are accepted.
     ///
     /// The request is the fixed `fuse_ioctl_in` header, then the input data. The reply is a
     /// 16-byte `fuse_ioctl_out` header, then the output data.
@@ -397,46 +418,46 @@ impl<D: BlockDevice> Server<D> {
         let in_size = arg_u32(body, 24)? as usize;
         let out_size = arg_u32(body, 28)? as usize;
         let data = body.get(IOCTL_IN_LEN..).ok_or(errno::EINVAL)?;
-        let number = cmd & 0xFFFF;
-        let mut reply = alloc::vec![0u8; IOCTL_OUT_LEN];
-        if number == FS_IOC_FSGETXATTR {
-            if out_size < FSX_LEN {
-                return Err(errno::EINVAL);
+        match cmd & 0xFFFF {
+            FS_IOC_GETFLAGS | FS_IOC_SETFLAGS => {
+                // The command encodes the width of the argument (4 for `int`, 8 for `long`). The
+                // kernel's buffer can be smaller than that: lsattr and chattr pass 4 bytes under
+                // an 8-byte command. So the transfer is the smaller of the two.
+                let encoded = ((cmd >> 16) & 0x3FFF) as usize;
+                let get = cmd & 0xFFFF == FS_IOC_GETFLAGS;
+                let width = if get { out_size } else { in_size }.min(encoded);
+                if width != 4 && width != 8 {
+                    return Err(errno::EINVAL);
+                }
+                if get {
+                    let flags = core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?.flags;
+                    Ok(ioctl_reply(&u64::from(flags).to_le_bytes()[..width]))
+                } else {
+                    set_flag_bytes(&mut self.vol, ino, data, width, now)?;
+                    Ok(ioctl_reply(&[]))
+                }
             }
-            let flags = core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?.flags;
-            let mut fsx = [0u8; FSX_LEN];
-            put_u32(&mut fsx, 0, to_xflags(flags));
-            put_u32(&mut reply, 8, 0); // no input vectors
-            put_u32(&mut reply, 12, 1); // one output vector: the fsxattr
-            reply.extend_from_slice(&fsx[..out_size.min(FSX_LEN)]);
-        } else if number == FS_IOC_FSSETXATTR {
-            if in_size < FSX_LEN || data.len() < FSX_LEN {
-                return Err(errno::EINVAL);
+            FS_IOC_FSGETXATTR => {
+                // `struct fsxattr` (28 bytes); only the flags word is meaningful here.
+                let flags = core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?.flags;
+                let mut xattr = [0u8; FSXATTR_LEN];
+                xattr[..4].copy_from_slice(&xflags_of(flags).to_le_bytes());
+                Ok(ioctl_reply(&xattr[..out_size.min(FSXATTR_LEN)]))
             }
-            let flags = from_xflags(get_u32(data, 0)).ok_or(errno::EINVAL)?;
-            core(self.vol.set_flags(ino, flags, now))?;
-        } else if number == FS_IOC_GETFLAGS {
-            if out_size < 4 {
-                return Err(errno::EINVAL);
+            FS_IOC_FSSETXATTR => {
+                let word = data.get(..4).ok_or(errno::EINVAL)?;
+                let xflags = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                // A bit this build does not store is refused, not dropped, so a caller never
+                // believes a flag was set when it was not.
+                if xflags & !KNOWN_XFLAGS != 0 {
+                    return Err(errno::EINVAL);
+                }
+                let flags = flags_of(xflags);
+                core(self.vol.set_flags(ino, flags, now))?;
+                Ok(ioctl_reply(&[]))
             }
-            let flags = core(self.vol.getattr(ino))?.ok_or(errno::ENOENT)?.flags;
-            let bytes = u64::from(flags).to_le_bytes();
-            put_u32(&mut reply, 8, 0); // no input vectors
-            put_u32(&mut reply, 12, 1); // one output vector: the flags
-            reply.extend_from_slice(&bytes[..out_size.min(8)]);
-        } else if number == FS_IOC_SETFLAGS {
-            let n = in_size.min(8);
-            if in_size < 4 || data.len() < n {
-                return Err(errno::EINVAL);
-            }
-            let mut value = [0u8; 8];
-            value[..n].copy_from_slice(&data[..n]);
-            let flags = u64::from_le_bytes(value) as u32;
-            core(self.vol.set_flags(ino, flags, now))?;
-        } else {
-            return Err(errno::ENOTTY);
+            _ => Err(errno::ENOTTY),
         }
-        Ok(reply)
     }
 
     fn readdir(&mut self, ino: u64, body: &[u8]) -> Res {
@@ -476,6 +497,64 @@ impl<D: BlockDevice> Server<D> {
 }
 
 /// Replies to an xattr request. A zero `size` asks for the length only.
+/// The reply to an ioctl that returns `data`: an empty `fuse_ioctl_out` with one output
+/// vector, then the data.
+fn ioctl_reply(data: &[u8]) -> Vec<u8> {
+    let mut reply = alloc::vec![0u8; IOCTL_OUT_LEN];
+    put_u32(&mut reply, 12, 1); // one output vector
+    reply.extend_from_slice(data);
+    reply
+}
+
+/// Applies the low `width` bytes of `data` as attribute flags.
+fn set_flag_bytes(
+    vol: &mut Volume<impl BlockDevice>,
+    ino: u64,
+    data: &[u8],
+    width: usize,
+    now: u64,
+) -> Result<(), i32> {
+    if data.len() < width {
+        return Err(errno::EINVAL);
+    }
+    let mut value = [0u8; 8];
+    value[..width].copy_from_slice(&data[..width]);
+    let flags = u64::from_le_bytes(value) as u32;
+    core(vol.set_flags(ino, flags, now))
+}
+
+/// Linux's `FS_XFLAG_*` bits for the attribute flags this filesystem stores. Immutable,
+/// append-only and no-dump are the same bits as `FS_IMMUTABLE_FL` and friends, but in the
+/// `fsxattr` word they sit at different positions.
+fn xflags_of(flags: u32) -> u32 {
+    let mut x = 0;
+    if flags & inode::FLAG_IMMUTABLE != 0 {
+        x |= FS_XFLAG_IMMUTABLE;
+    }
+    if flags & inode::FLAG_APPEND_ONLY != 0 {
+        x |= FS_XFLAG_APPEND;
+    }
+    if flags & inode::FLAG_NODUMP != 0 {
+        x |= FS_XFLAG_NODUMP;
+    }
+    x
+}
+
+/// The inverse of [`xflags_of`], for bits in [`KNOWN_XFLAGS`]. The caller refuses other bits.
+fn flags_of(xflags: u32) -> u32 {
+    let mut f = 0;
+    if xflags & FS_XFLAG_IMMUTABLE != 0 {
+        f |= inode::FLAG_IMMUTABLE;
+    }
+    if xflags & FS_XFLAG_APPEND != 0 {
+        f |= inode::FLAG_APPEND_ONLY;
+    }
+    if xflags & FS_XFLAG_NODUMP != 0 {
+        f |= inode::FLAG_NODUMP;
+    }
+    f
+}
+
 fn xattr_reply(data: &[u8], size: u32) -> Res {
     if size == 0 {
         Ok(p::xattr_size_bytes(data.len() as u32).to_vec())
@@ -966,7 +1045,11 @@ mod tests {
         let (err, size) = call(&mut s, request(op::GETXATTR, file, ROOT_CALLER, &probe));
         assert_eq!(err, 0);
         assert_eq!(get_u32(&size, 0), 3);
-        assert_eq!(size.len(), 8, "fuse_getxattr_out is 8 bytes");
+        assert_eq!(
+            size.len(),
+            8,
+            "fuse_getxattr_out is 8 bytes; the kernel wants exactly that"
+        );
 
         let mut fetch = alloc::vec![0u8; 8];
         put_u32(&mut fetch, 0, 3);
@@ -1077,6 +1160,189 @@ mod tests {
             "some blocks are in use"
         );
         assert_eq!(get_u32(&out, 40), 1024);
+    }
+
+    #[test]
+    fn a_file_unlinked_while_open_stays_readable_until_the_last_release() {
+        let mut s = server();
+        let (err, created) = call(
+            &mut s,
+            request(
+                op::CREATE,
+                FUSE_ROOT,
+                ROOT_CALLER,
+                &create_body(0o100644, 0, "gone"),
+            ),
+        );
+        assert_eq!(err, 0);
+        let file = entry_nodeid(&created);
+        let mut write = alloc::vec![0u8; 40];
+        put_u64(&mut write, 8, 0);
+        write.extend_from_slice(b"kept");
+        assert_eq!(
+            call(&mut s, request(op::WRITE, file, ROOT_CALLER, &write)).0,
+            0
+        );
+
+        // Unlink while the create's handle is still open.
+        assert_eq!(
+            call(
+                &mut s,
+                request(op::UNLINK, FUSE_ROOT, ROOT_CALLER, &cname("gone"))
+            )
+            .0,
+            0
+        );
+        let mut read = alloc::vec![0u8; 40];
+        put_u64(&mut read, 8, 0);
+        put_u32(&mut read, 16, 4);
+        let (err, data) = call(&mut s, request(op::READ, file, ROOT_CALLER, &read));
+        assert_eq!(err, 0, "still readable while open");
+        assert_eq!(data, b"kept");
+        assert_eq!(
+            call(&mut s, request(op::GETATTR, file, ROOT_CALLER, &[0; 16])).0,
+            0,
+            "stored while open"
+        );
+
+        // The last release frees it.
+        let release = alloc::vec![0u8; 24];
+        assert_eq!(
+            call(&mut s, request(op::RELEASE, file, ROOT_CALLER, &release)).0,
+            0
+        );
+        assert_ne!(
+            call(&mut s, request(op::GETATTR, file, ROOT_CALLER, &[0; 16])).0,
+            0,
+            "freed after the last release"
+        );
+    }
+
+    #[test]
+    fn flag_ioctls_transfer_the_smaller_of_the_command_width_and_the_buffer() {
+        // lsattr and chattr encode FS_IOC_GETFLAGS as an 8-byte `long`, but pass a 4-byte
+        // buffer. The reply must carry 4 bytes, and so must the set request.
+        let mut s = server();
+        let (err, entry) = call(
+            &mut s,
+            request(
+                op::CREATE,
+                FUSE_ROOT,
+                ROOT_CALLER,
+                &create_body(0o100644, 0, "narrow"),
+            ),
+        );
+        assert_eq!(err, 0);
+        let file = entry_nodeid(&entry);
+        const SET_8: u32 = 0x4008_6602;
+        const GET_8: u32 = 0x8008_6601;
+
+        let set = ioctl_body(SET_8, 0, &0x40u32.to_le_bytes());
+        assert_eq!(
+            call(&mut s, request(op::IOCTL, file, ROOT_CALLER, &set)).0,
+            0
+        );
+
+        let get = ioctl_body(GET_8, 4, &[]);
+        let (err, reply) = call(&mut s, request(op::IOCTL, file, ROOT_CALLER, &get));
+        assert_eq!(err, 0);
+        assert_eq!(
+            &reply[16..],
+            &0x40u32.to_le_bytes(),
+            "four bytes, the flags"
+        );
+    }
+
+    #[test]
+    fn fsxattr_ioctls_map_linux_xflags_to_the_stored_flags() {
+        // Newer lsattr and chattr use FS_IOC_FSGETXATTR and FS_IOC_FSSETXATTR (28-byte fsxattr).
+        let mut s = server();
+        let (err, entry) = call(
+            &mut s,
+            request(
+                op::CREATE,
+                FUSE_ROOT,
+                ROOT_CALLER,
+                &create_body(0o100644, 0, "xattr-flags"),
+            ),
+        );
+        assert_eq!(err, 0);
+        let file = entry_nodeid(&entry);
+        const GETX: u32 = 0x801C_581F;
+        const SETX: u32 = 0x401C_5820;
+
+        // Immutable (FS_XFLAG_IMMUTABLE, bit 3) in the fsxattr word.
+        let mut word = alloc::vec![0u8; 28];
+        word[..4].copy_from_slice(&0x8u32.to_le_bytes());
+        let set = ioctl_body(SETX, 0, &word);
+        assert_eq!(
+            call(&mut s, request(op::IOCTL, file, ROOT_CALLER, &set)).0,
+            0
+        );
+
+        // The stored flag is FLAG_IMMUTABLE (0x10), visible through the old ioctl as well.
+        let get_flags = ioctl_body(0x8008_6601, 8, &[]);
+        let (_, reply) = call(&mut s, request(op::IOCTL, file, ROOT_CALLER, &get_flags));
+        assert_eq!(get_u32(&reply, 16), 0x10);
+
+        let get = ioctl_body(GETX, 28, &[]);
+        let (err, reply) = call(&mut s, request(op::IOCTL, file, ROOT_CALLER, &get));
+        assert_eq!(err, 0);
+        assert_eq!(reply.len(), 16 + 28, "the whole fsxattr comes back");
+        assert_eq!(get_u32(&reply, 16), 0x8, "the immutable xflag");
+    }
+
+    #[test]
+    fn lseek_finds_data_and_holes_and_refuses_past_the_end() {
+        let mut s = server();
+        let (err, created) = call(
+            &mut s,
+            request(
+                op::CREATE,
+                FUSE_ROOT,
+                ROOT_CALLER,
+                &create_body(0o100644, 0, "sparse"),
+            ),
+        );
+        assert_eq!(err, 0);
+        let file = entry_nodeid(&created);
+        // One byte at offset 2048 leaves blocks 0 and 1 as a hole, and the file 2049 bytes long.
+        let mut write = alloc::vec![0u8; 40];
+        put_u64(&mut write, 8, 2048);
+        write.push(b'x');
+        assert_eq!(
+            call(&mut s, request(op::WRITE, file, ROOT_CALLER, &write)).0,
+            0
+        );
+
+        let seek = |s: &mut Server<MemDevice>, offset: u64, whence: u32| {
+            let mut body = alloc::vec![0u8; 40];
+            put_u64(&mut body, 8, offset);
+            put_u32(&mut body, 16, whence);
+            let (err, out) = call(s, request(op::LSEEK, file, ROOT_CALLER, &body));
+            (err, if err == 0 { get_u64(&out, 0) } else { 0 })
+        };
+        assert_eq!(seek(&mut s, 0, 3), (0, 2048), "SEEK_DATA skips the hole");
+        assert_eq!(
+            seek(&mut s, 0, 4),
+            (0, 0),
+            "SEEK_HOLE at the start of the hole"
+        );
+        assert_eq!(
+            seek(&mut s, 2048, 4),
+            (0, 2049),
+            "the end of the file is a hole"
+        );
+        assert_eq!(
+            seek(&mut s, 2049, 3),
+            (-errno::ENXIO, 0),
+            "no data at the end"
+        );
+        assert_eq!(
+            seek(&mut s, 0, 1),
+            (-errno::EINVAL, 0),
+            "SEEK_SET is the kernel's job"
+        );
     }
 
     #[test]

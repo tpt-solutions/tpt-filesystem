@@ -39,25 +39,36 @@ unsafe extern "C" {
 }
 
 /// Mounts the filesystem at `mountpoint` and serves it until it is unmounted.
+///
+/// Without `allow_other`, the kernel refuses every caller except the one that mounted, with
+/// `EACCES`, before the driver sees the request. With it, other users reach the driver.
+///
+/// The mount always uses `default_permissions`. The kernel then checks the mode bits on every
+/// path walk and open, as it does for a local filesystem. Without it, the kernel skips the
+/// driver for names it has cached, so a directory without search permission could still be
+/// reached. The driver checks the same rules again on each operation, and also honours ACL
+/// entries, which the kernel's mode-bit check does not see.
 pub fn mount_and_serve<D: BlockDevice>(
     server: &mut Server<D>,
     mountpoint: &Path,
+    allow_other: bool,
 ) -> io::Result<()> {
     let mut connection = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/fuse")?;
     let owner = fs::metadata(mountpoint)?;
-    // allow_other lets every user reach the mount, so the driver's own permission checks decide
-    // access. Without it the kernel refuses everyone but the user who mounted, before the driver
-    // sees the request. Only root may pass allow_other, so this needs root, as mounting does.
-    let options = format!(
-        "fd={},rootmode={},user_id={},group_id={},allow_other",
+    // Only root may pass allow_other, so the opt-in flag needs root, as mounting does.
+    let mut options = format!(
+        "fd={},rootmode={},user_id={},group_id={},default_permissions",
         connection.as_raw_fd(),
         ROOT_MODE,
         owner.uid(),
         owner.gid()
     );
+    if allow_other {
+        options.push_str(",allow_other");
+    }
     mount_fuse(mountpoint, &options)?;
     serve(server, &mut connection)
 }

@@ -24,6 +24,8 @@ pub const ENOTDIR: i32 = 20;
 pub const EISDIR: i32 = 21;
 /// Invalid argument.
 pub const EINVAL: i32 = 22;
+/// No such device or address. `lseek` returns it when there is no data or hole to seek to.
+pub const ENXIO: i32 = 6;
 /// Inappropriate ioctl for device.
 pub const ENOTTY: i32 = 25;
 /// File too large.
@@ -57,6 +59,7 @@ pub fn of(error: Error) -> i32 {
         Error::DirectoryNotEmpty => ENOTEMPTY,
         Error::InvalidArgument | Error::NotASymlink => EINVAL,
         Error::InvalidName => EINVAL,
+        Error::NameTooLong => ENAMETOOLONG,
         Error::Unsupported => ENOSYS,
         Error::ReadOnly => EROFS,
         Error::NoSpace | Error::LogFull => ENOSPC,

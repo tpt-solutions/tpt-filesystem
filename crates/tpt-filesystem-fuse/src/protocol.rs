@@ -94,6 +94,9 @@ pub mod op {
     pub const BATCH_FORGET: u32 = 42;
     /// An ioctl on a file. Used for the attribute flags (lsattr and chattr).
     pub const IOCTL: u32 = 39;
+    /// Seek to the next data or hole (`SEEK_DATA`, `SEEK_HOLE`). The kernel sends these two
+    /// whence values only.
+    pub const LSEEK: u32 = 46;
 }
 
 /// `SETATTR` valid-mask bits.
@@ -106,6 +109,8 @@ pub mod setattr {
     pub const GID: u32 = 1 << 2;
     /// The size is set.
     pub const SIZE: u32 = 1 << 3;
+    /// The request names an open file handle (ftruncate and fchmod-style calls).
+    pub const FH: u32 = 1 << 6;
     /// The access time is set to the value in the request.
     pub const ATIME: u32 = 1 << 4;
     /// The modification time is set to the value in the request.
@@ -266,7 +271,8 @@ pub fn write_bytes(size: u32) -> [u8; 8] {
 }
 
 /// Writes a `struct fuse_getxattr_out` (8 bytes: a size and padding), used when the caller
-/// probes the size. The kernel rejects a reply of any other length, so this must stay 8.
+/// probes the size. The kernel rejects a reply of any other length with `EIO`, so this must
+/// stay 8.
 pub fn xattr_size_bytes(size: u32) -> [u8; 8] {
     let mut b = [0u8; 8];
     put_u32(&mut b, 0, size);
