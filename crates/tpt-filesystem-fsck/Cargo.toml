@@ -2,6 +2,9 @@
 [package]
 name = "tpt-filesystem-fsck"
 description = "Checks the consistency of a tpt-filesystem image"
+readme = "README.md"
+keywords = ["filesystem", "fsck", "repair", "consistency", "disk-image"]
+categories = ["command-line-utilities", "filesystem"]
 version.workspace = true
 edition.workspace = true
 license.workspace = true

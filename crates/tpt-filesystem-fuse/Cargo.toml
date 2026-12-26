@@ -2,6 +2,9 @@
 [package]
 name = "tpt-filesystem-fuse"
 description = "Mounts a tpt-filesystem image through FUSE"
+readme = "README.md"
+keywords = ["fuse", "filesystem", "mount", "userspace", "copy-on-write"]
+categories = ["filesystem", "os::linux-apis", "command-line-utilities"]
 version.workspace = true
 edition.workspace = true
 license.workspace = true

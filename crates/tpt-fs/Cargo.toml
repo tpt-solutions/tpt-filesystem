@@ -2,6 +2,9 @@
 [package]
 name = "tpt-fs"
 description = "Management command for tpt-filesystem images: subvolumes, snapshots, quotas, and growth"
+readme = "README.md"
+keywords = ["filesystem", "snapshot", "subvolume", "quota", "cli"]
+categories = ["command-line-utilities", "filesystem"]
 version.workspace = true
 edition.workspace = true
 license.workspace = true

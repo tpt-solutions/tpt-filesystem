@@ -2,6 +2,9 @@
 [package]
 name = "tpt-filesystem-mkfs"
 description = "Formats an image file as a new tpt-filesystem"
+readme = "README.md"
+keywords = ["filesystem", "mkfs", "format", "copy-on-write", "disk-image"]
+categories = ["command-line-utilities", "filesystem"]
 version.workspace = true
 edition.workspace = true
 license.workspace = true
