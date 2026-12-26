@@ -316,3 +316,132 @@ fn bad_commands_exit_one_with_usage() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("usage:"));
     assert_eq!(tpt_fs(&[]).status.code(), Some(1));
 }
+
+#[test]
+fn snapshot_list_shows_only_read_only_subvolumes() {
+    let image = TempImage::new("snap-list");
+    make_image(image.path());
+    let img = path_arg(image.path());
+
+    let none = tpt_fs(&[img, "snapshot", "list"]);
+    assert!(
+        none.status.success(),
+        "{}",
+        String::from_utf8_lossy(&none.stderr)
+    );
+    assert_eq!(stdout(&none), "");
+
+    assert!(
+        tpt_fs(&[img, "subvolume", "snapshot", "nightly"])
+            .status
+            .success()
+    );
+    let listed = tpt_fs(&[img, "snapshot", "list"]);
+    assert!(listed.status.success());
+    assert!(
+        stdout(&listed).contains("nightly\tread-only"),
+        "{}",
+        stdout(&listed)
+    );
+    assert!(!stdout(&listed).contains("writable"), "{}", stdout(&listed));
+
+    let json = stdout(&tpt_fs(&[img, "snapshot", "list", "--json"]));
+    assert!(
+        json.starts_with("[{") && json.contains("\"name\":\"nightly\""),
+        "{json}"
+    );
+
+    assert_eq!(
+        tpt_fs(&[img, "snapshot", "list", "extra"]).status.code(),
+        Some(1)
+    );
+}
+
+#[test]
+fn attr_accepts_a_path_as_well_as_an_inode_number() {
+    let image = TempImage::new("attr-path");
+    make_image(image.path());
+    let img = path_arg(image.path());
+    {
+        let mut vol = Volume::open(FileDevice::open(image.path()).unwrap()).unwrap();
+        let dir = vol
+            .create(ROOT_INODE, "dir", FileType::Directory, 0o755, 0)
+            .unwrap();
+        vol.create(dir, "file", FileType::Regular, 0o644, 0)
+            .unwrap();
+        vol.commit().unwrap();
+    }
+
+    let set = tpt_fs(&[img, "attr", "set", "/dir/file", "append-only"]);
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let show = tpt_fs(&[img, "attr", "show", "dir/file"]);
+    assert!(show.status.success());
+    assert!(
+        stdout(&show).ends_with(": append-only\n"),
+        "{}",
+        stdout(&show)
+    );
+
+    let missing = tpt_fs(&[img, "attr", "show", "/dir/nothing"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no file at /dir/nothing"));
+}
+
+#[test]
+fn fsck_and_scrub_report_a_clean_image_and_exit_two_on_damage() {
+    let image = TempImage::new("check");
+    make_image(image.path());
+    let img = path_arg(image.path());
+    let file = {
+        let mut vol = Volume::open(FileDevice::open(image.path()).unwrap()).unwrap();
+        let a = vol
+            .create(ROOT_INODE, "a", FileType::Regular, 0o644, 0)
+            .unwrap();
+        vol.write(a, 0, &[7u8; 1024], 0).unwrap();
+        vol.commit().unwrap();
+        a
+    };
+
+    let fsck = tpt_fs(&[img, "fsck"]);
+    assert!(fsck.status.success(), "{}", stdout(&fsck));
+    assert!(stdout(&fsck).contains("no problems found"));
+    let scrub = tpt_fs(&[img, "scrub"]);
+    assert!(scrub.status.success(), "{}", stdout(&scrub));
+    assert!(stdout(&scrub).contains("no errors"));
+
+    // The log flags only make sense with --repair.
+    assert_eq!(
+        tpt_fs(&[img, "scrub", "--log", "x.log"]).status.code(),
+        Some(1)
+    );
+
+    {
+        let mut store = BlockStore::open(FileDevice::open(image.path()).unwrap()).unwrap();
+        let block = extent::lookup(&mut store, 1, file, 0).unwrap().unwrap();
+        let mut dev = store.into_device();
+        dev.write_at(block.physical * 1024 + 5, &[0xEE]).unwrap();
+    }
+    let damaged = tpt_fs(&[img, "scrub"]);
+    assert_eq!(damaged.status.code(), Some(2), "{}", stdout(&damaged));
+    assert!(
+        stdout(&damaged).contains("errors found"),
+        "{}",
+        stdout(&damaged)
+    );
+
+    // Without a snapshot there is no copy to repair from, so the damage remains.
+    let log = TempImage::new("check-log");
+    let repaired = tpt_fs(&[img, "scrub", "--repair", "--log", path_arg(log.path())]);
+    assert_eq!(repaired.status.code(), Some(2));
+    let written = std::fs::read_to_string(log.path()).unwrap();
+    assert!(written.contains("unrepairable: inode"), "{written}");
+    assert!(
+        written.contains("pass: 0 repaired, 1 unrepairable"),
+        "{written}"
+    );
+    let _ = std::fs::remove_file(log.path());
+}

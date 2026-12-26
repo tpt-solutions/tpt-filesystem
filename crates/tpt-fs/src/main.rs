@@ -17,12 +17,22 @@
 //! tpt-fs IMAGE receive NAME < stream
 //! tpt-fs IMAGE defrag
 //! tpt-fs IMAGE repair-data
-//! tpt-fs IMAGE attr show INODE
-//! tpt-fs IMAGE attr set INODE immutable|append-only|nodump|none ...
+//! tpt-fs IMAGE attr show TARGET
+//! tpt-fs IMAGE attr set TARGET immutable|append-only|nodump|none ...
+//! tpt-fs IMAGE snapshot list [--json]
+//! tpt-fs IMAGE fsck [--repair [--log FILE]]
+//! tpt-fs IMAGE scrub [--repair [--log FILE]]
 //! ```
 //!
-//! `attr` shows or sets the attribute flags of a file, by inode number. Setting the protected
-//! flags (immutable, append-only) is allowed because the command runs as root.
+//! `attr` shows or sets the attribute flags of a file. TARGET is an inode number, or a path
+//! from the root of the default subvolume (`/dir/file`). Setting the protected flags
+//! (immutable, append-only) is allowed because the command runs as root.
+//!
+//! `snapshot list` lists the read-only subvolumes, which are the snapshots.
+//!
+//! `fsck` and `scrub` do what `tpt-filesystem-fsck` and `tpt-filesystem-scrub` do, with the
+//! same flags, output and log format. `fsck` checks the whole image; `scrub` verifies every
+//! checksum. Exit status 2 means that problems remain after the command.
 //!
 //! `repair-data` rewrites damaged data blocks of the default subvolume from the first
 //! snapshot copy that verifies. It exits with status 1 if some damage has no good copy.
@@ -36,7 +46,8 @@
 //! named `NAME`. A failed receive removes its partial subvolume. Run these on an unmounted
 //! image.
 //!
-//! Exit status: 0 on success, 1 on any error (the message goes to stderr).
+//! Exit status: 0 on success, 2 when `fsck` or `scrub` finds problems that remain, and 1 on
+//! any error (the message goes to stderr).
 
 #![forbid(unsafe_code)]
 
@@ -68,13 +79,17 @@ const USAGE: &str = "usage:
   tpt-fs IMAGE receive NAME < stream
   tpt-fs IMAGE defrag
   tpt-fs IMAGE repair-data
-  tpt-fs IMAGE attr show INODE
-  tpt-fs IMAGE attr set INODE immutable|append-only|nodump|none ...";
+  tpt-fs IMAGE attr show TARGET
+  tpt-fs IMAGE attr set TARGET immutable|append-only|nodump|none ...
+  tpt-fs IMAGE snapshot list [--json]
+  tpt-fs IMAGE fsck [--repair [--log FILE]]
+  tpt-fs IMAGE scrub [--repair [--log FILE]]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(2),
         Err(message) if message == USAGE => {
             eprintln!("{USAGE}");
             ExitCode::FAILURE
@@ -86,20 +101,25 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: &[String]) -> Result<(), String> {
+/// Runs one command. `Ok(true)` is success; `Ok(false)` means `fsck` or `scrub` found
+/// problems that remain. Every other command returns `Ok(true)` or an error.
+fn run(args: &[String]) -> Result<bool, String> {
     let (image, rest) = match args {
         [image, rest @ ..] if !rest.is_empty() => (Path::new(image), rest),
         _ => return Err(USAGE.into()),
     };
     match rest {
-        [cmd, sub, tail @ ..] if cmd == "subvolume" => subvolume(image, sub, tail),
-        [cmd, sub, tail @ ..] if cmd == "quota" => quota(image, sub, tail),
-        [cmd, sub, tail @ ..] if cmd == "attr" => attr(image, sub, tail),
-        [cmd, size] if cmd == "grow" => grow(image, size),
-        [cmd, name, tail @ ..] if cmd == "send" => send_stream(image, name, tail),
-        [cmd, name] if cmd == "receive" => receive_stream(image, name),
-        [cmd] if cmd == "defrag" => defrag(image),
-        [cmd] if cmd == "repair-data" => repair_data(image),
+        [cmd, sub, tail @ ..] if cmd == "subvolume" => subvolume(image, sub, tail).map(|()| true),
+        [cmd, sub, tail @ ..] if cmd == "snapshot" => snapshot(image, sub, tail).map(|()| true),
+        [cmd, sub, tail @ ..] if cmd == "quota" => quota(image, sub, tail).map(|()| true),
+        [cmd, sub, tail @ ..] if cmd == "attr" => attr(image, sub, tail).map(|()| true),
+        [cmd, size] if cmd == "grow" => grow(image, size).map(|()| true),
+        [cmd, name, tail @ ..] if cmd == "send" => send_stream(image, name, tail).map(|()| true),
+        [cmd, name] if cmd == "receive" => receive_stream(image, name).map(|()| true),
+        [cmd] if cmd == "defrag" => defrag(image).map(|()| true),
+        [cmd] if cmd == "repair-data" => repair_data(image).map(|()| true),
+        [cmd, tail @ ..] if cmd == "fsck" => fsck_command(image, tail),
+        [cmd, tail @ ..] if cmd == "scrub" => scrub_command(image, tail),
         _ => Err(USAGE.into()),
     }
 }
@@ -202,15 +222,7 @@ fn subvolume(image: &Path, sub: &str, tail: &[String]) -> Result<(), String> {
         ("list", _) => {
             let mut vol = open(image)?;
             let subvolumes = vol.subvolumes().map_err(err)?;
-            if json {
-                let items: Vec<String> = subvolumes.iter().map(subvolume_json).collect();
-                println!("[{}]", items.join(","));
-            } else {
-                for s in &subvolumes {
-                    let kind = if s.read_only { "read-only" } else { "writable" };
-                    println!("{}\t{}\t{kind}", s.id, s.name);
-                }
-            }
+            print_subvolumes(&subvolumes, json);
             Ok(())
         }
         ("snapshot", [name]) => {
@@ -246,6 +258,40 @@ fn subvolume(image: &Path, sub: &str, tail: &[String]) -> Result<(), String> {
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// Prints subvolumes as tab-separated lines (id, name, kind), or as a JSON array.
+fn print_subvolumes(subvolumes: &[SubvolumeInfo], json: bool) {
+    if json {
+        let items: Vec<String> = subvolumes.iter().map(subvolume_json).collect();
+        println!("[{}]", items.join(","));
+    } else {
+        for s in subvolumes {
+            let kind = if s.read_only { "read-only" } else { "writable" };
+            println!("{}\t{}\t{kind}", s.id, s.name);
+        }
+    }
+}
+
+/// `snapshot list [--json]`: the read-only subvolumes of the image.
+fn snapshot(image: &Path, sub: &str, tail: &[String]) -> Result<(), String> {
+    match (sub, tail) {
+        ("list", []) => list_snapshots(image, false),
+        ("list", [flag]) if flag == "--json" => list_snapshots(image, true),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn list_snapshots(image: &Path, json: bool) -> Result<(), String> {
+    let mut vol = open(image)?;
+    let snapshots: Vec<SubvolumeInfo> = vol
+        .subvolumes()
+        .map_err(err)?
+        .into_iter()
+        .filter(|s| s.read_only)
+        .collect();
+    print_subvolumes(&snapshots, json);
+    Ok(())
 }
 
 fn quota(image: &Path, sub: &str, tail: &[String]) -> Result<(), String> {
@@ -334,20 +380,20 @@ fn quota(image: &Path, sub: &str, tail: &[String]) -> Result<(), String> {
     }
 }
 
-/// `attr show INODE` and `attr set INODE NAME...`, for the attribute flags of a file. Names are
-/// `immutable`, `append-only` and `nodump`, or `none` to clear them all. Setting the protected
-/// flags needs root, which this command runs as.
+/// `attr show TARGET` and `attr set TARGET NAME...`, for the attribute flags of a file. TARGET
+/// is an inode number or a path. Names are `immutable`, `append-only` and `nodump`, or `none`
+/// to clear them all. Setting the protected flags needs root, which this command runs as.
 fn attr(image: &Path, sub: &str, tail: &[String]) -> Result<(), String> {
-    let [inode, names @ ..] = tail else {
+    let [target, names @ ..] = tail else {
         return Err(USAGE.into());
     };
-    let ino = parse_u64(inode)?;
     match sub {
         "show" => {
             if !names.is_empty() {
                 return Err(USAGE.into());
             }
             let mut vol = open(image)?;
+            let ino = attr_target(&mut vol, target)?;
             let node = vol
                 .getattr(ino)
                 .map_err(err)?
@@ -367,6 +413,7 @@ fn attr(image: &Path, sub: &str, tail: &[String]) -> Result<(), String> {
                 };
             }
             let mut vol = open(image)?;
+            let ino = attr_target(&mut vol, target)?;
             vol.set_flags(ino, flags, now_nanos()?).map_err(err)?;
             vol.commit().map_err(err)?;
             println!("inode {ino}: {}", flag_names(flags));
@@ -374,6 +421,199 @@ fn attr(image: &Path, sub: &str, tail: &[String]) -> Result<(), String> {
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// The inode a `attr` target names: a number is an inode number; anything else is a path
+/// from the root of the default subvolume.
+fn attr_target(vol: &mut Volume<FileDevice>, target: &str) -> Result<u64, String> {
+    if let Ok(ino) = target.parse::<u64>() {
+        return Ok(ino);
+    }
+    vol.resolve_path(target)
+        .map_err(err)?
+        .map(|(ino, _)| ino)
+        .ok_or_else(|| format!("no file at {target}"))
+}
+
+/// `fsck [--repair [--log FILE]]`: checks the default image like `tpt-filesystem-fsck`.
+/// Returns whether the image is consistent afterwards.
+fn fsck_command(image: &Path, tail: &[String]) -> Result<bool, String> {
+    let (repair, log) = check_flags(tail)?;
+    let mut vol = open(image)?;
+    if repair {
+        let now = now_nanos()?;
+        let summary = vol
+            .fsck_repair(now)
+            .map_err(|e| format!("cannot repair {}: {e}", image.display()))?;
+        for problem in &summary.fixed {
+            println!("repaired: {problem}");
+        }
+        println!("{} problems repaired", summary.fixed.len());
+        if let Some(log) = log {
+            append_fsck_log(log, image, now, &summary.fixed, &summary.remaining)?;
+        }
+        let report = vol.fsck().map_err(err)?;
+        return Ok(print_fsck(image, &report, &summary.remaining));
+    }
+    let report = vol.fsck().map_err(err)?;
+    let problems = report.problems.clone();
+    Ok(print_fsck(image, &report, &problems))
+}
+
+/// `scrub [--repair [--log FILE]]`: verifies every checksum like `tpt-filesystem-scrub`.
+/// Returns whether every block verifies afterwards.
+fn scrub_command(image: &Path, tail: &[String]) -> Result<bool, String> {
+    let (repair, log) = check_flags(tail)?;
+    let mut vol = open(image)?;
+    if repair {
+        let repaired = vol
+            .repair_from_snapshots()
+            .map_err(|e| format!("cannot repair {}: {e}", image.display()))?;
+        vol.commit().map_err(err)?;
+        for (ino, index) in &repaired.repaired {
+            println!("inode {ino}, block {index}: repaired from a snapshot");
+        }
+        for (ino, index) in &repaired.unrepairable {
+            println!("inode {ino}, block {index}: no good copy in any snapshot");
+        }
+        println!(
+            "repaired {} blocks, {} unrepairable",
+            repaired.repaired.len(),
+            repaired.unrepairable.len()
+        );
+        if let Some(log) = log {
+            append_scrub_log(log, image, now_nanos()?, &repaired)?;
+        }
+    }
+    let report = vol.scrub();
+    Ok(print_scrub(image, &report))
+}
+
+/// Parses `[--repair [--log FILE]]` for `fsck` and `scrub`.
+fn check_flags(tail: &[String]) -> Result<(bool, Option<&str>), String> {
+    let mut repair = false;
+    let mut log = None;
+    let mut rest = tail.iter();
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "--repair" => repair = true,
+            "--log" => log = Some(rest.next().ok_or(USAGE)?.as_str()),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    if log.is_some() && !repair {
+        return Err("--log only applies with --repair".into());
+    }
+    Ok((repair, log))
+}
+
+/// Appends one line per repaired problem to `log`, then a line for the pass.
+fn append_fsck_log(
+    log: &str,
+    image: &Path,
+    now: u64,
+    fixed: &[tpt_filesystem_core::fsck::Problem],
+    remaining: &[tpt_filesystem_core::fsck::Problem],
+) -> Result<(), String> {
+    let mut text = String::new();
+    for problem in fixed {
+        text.push_str(&format!("{now} {} repaired: {problem}\n", image.display()));
+    }
+    text.push_str(&format!(
+        "{now} {} pass: {} repaired, {} remaining\n",
+        image.display(),
+        fixed.len(),
+        remaining.len()
+    ));
+    append_text(log, &text)
+}
+
+/// Appends one line per block repaired or left unrepairable, then a line for the pass.
+fn append_scrub_log(
+    log: &str,
+    image: &Path,
+    now: u64,
+    repaired: &tpt_filesystem_core::volume::RepairReport,
+) -> Result<(), String> {
+    let mut text = String::new();
+    for (ino, index) in &repaired.repaired {
+        text.push_str(&format!(
+            "{now} {} repaired: inode {ino}, block {index} from a snapshot\n",
+            image.display()
+        ));
+    }
+    for (ino, index) in &repaired.unrepairable {
+        text.push_str(&format!(
+            "{now} {} unrepairable: inode {ino}, block {index}, no good copy in any snapshot\n",
+            image.display()
+        ));
+    }
+    text.push_str(&format!(
+        "{now} {} pass: {} repaired, {} unrepairable\n",
+        image.display(),
+        repaired.repaired.len(),
+        repaired.unrepairable.len()
+    ));
+    append_text(log, &text)
+}
+
+fn append_text(log: &str, text: &str) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .map_err(|e| format!("cannot open log {log}: {e}"))?;
+    file.write_all(text.as_bytes())
+        .map_err(|e| format!("cannot write log {log}: {e}"))
+}
+
+/// Prints what `fsck` left and returns whether the image is consistent.
+fn print_fsck(
+    image: &Path,
+    report: &tpt_filesystem_core::fsck::FsckReport,
+    problems: &[tpt_filesystem_core::fsck::Problem],
+) -> bool {
+    println!(
+        "checked {}: {} subvolumes, {} inodes",
+        image.display(),
+        report.subvolumes,
+        report.inodes
+    );
+    for error in &report.scrub.errors {
+        println!("checksum: block {}: {}", error.block, error.kind);
+    }
+    for problem in problems {
+        println!("{problem}");
+    }
+    if problems.is_empty() && report.scrub.is_clean() {
+        println!("no problems found");
+        return true;
+    }
+    println!(
+        "{} problems, {} checksum errors",
+        problems.len(),
+        report.scrub.errors.len()
+    );
+    false
+}
+
+/// Prints the scrub report and returns whether every block verifies.
+fn print_scrub(image: &Path, report: &tpt_filesystem_core::scrub::ScrubReport) -> bool {
+    println!(
+        "scrubbed {}: {} metadata nodes, {} data blocks",
+        image.display(),
+        report.metadata_nodes,
+        report.data_blocks
+    );
+    if report.is_clean() {
+        println!("no errors");
+        return true;
+    }
+    for error in &report.errors {
+        println!("block {}: {} (unrepairable)", error.block, error.kind);
+    }
+    println!("{} errors found", report.errors.len());
+    false
 }
 
 /// The current time in nanoseconds since the Unix epoch, for changes the command makes.
