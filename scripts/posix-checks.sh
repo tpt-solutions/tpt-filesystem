@@ -34,7 +34,9 @@ chmod 755 "$AS"
 
 mkdir "$MNT"
 "$BIN/tpt-filesystem-mkfs" --size 64M --block-size 4096 --log-size 4M "$IMG" >/dev/null || exit 1
-"$BIN/tpt-filesystem-fuse" "$IMG" "$MNT" > "$WORK/fuse.log" 2>&1 &
+# --allow-other lets the unprivileged checks reach the mount. Without it the kernel refuses
+# every user but the one that mounted, before the driver's permission checks run.
+"$BIN/tpt-filesystem-fuse" --allow-other "$IMG" "$MNT" > "$WORK/fuse.log" 2>&1 &
 sleep 2
 
 # A world-writable scratch area, so unprivileged users can work in it.

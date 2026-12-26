@@ -454,11 +454,11 @@ Every dependency must be MIT-electable; we elect MIT.
 | crc32c | Apache-2.0 OR MIT | CRC32C checksums |
 | sha2 | MIT OR Apache-2.0 | SHA-256 checksums (optional) |
 | lz4_flex | MIT | LZ4 compression |
-| zstd | MIT | Zstd compression (bundled libzstd elected under BSD; verify in audit) |
+| zstd | BSD-3-Clause (checked 2026-11-26; not MIT) | Zstd compression (needs a policy decision before use) |
 | rayon | MIT OR Apache-2.0 | Parallel processing |
 | tempfile | MIT OR Apache-2.0 | Test fixtures |
 
-Licenses on this table must be re-verified against each crate's published metadata during the first audit (SPDX strings above are expected values, not yet verified).
+Licenses on this table were checked against crate metadata on 2026-11-26. All match except `zstd`: its crate is `BSD-3-Clause` alone, not MIT, so the MIT-only policy in `deny.toml` rejects it. Using it needs a policy decision. See DEPENDENCIES.md and TODO.md.
 
 Forbidden: Apache-2.0-only, GPL, AGPL, CDDL, and patent-retaliation terms we cannot satisfy. `blake3` is excluded (CC0 OR Apache-2.0, no MIT option).
 
