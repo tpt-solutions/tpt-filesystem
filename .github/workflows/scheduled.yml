@@ -1,13 +1,20 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Long-running checks, kept out of ci.yml so they do not run on every push: the stability
-# churn test (TODO Phase 7) and the throughput comparison (TODO Phase 4). Runs weekly, and
-# on demand from the Actions tab.
+# churn test (TODO Phase 7) and the throughput comparison (TODO Phase 4). Runs weekly. On
+# demand from the Actions tab, `job` picks one: `perf` skips the 30-minute churn test, which
+# is what recording a baseline needs.
 name: Scheduled checks
 
 on:
   schedule:
     - cron: "0 4 * * 1"
   workflow_dispatch:
+    inputs:
+      job:
+        description: "Which job to run"
+        type: choice
+        options: [all, perf]
+        default: all
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,6 +22,7 @@ env:
 jobs:
   stability:
     name: Long-running churn (30 minutes)
+    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -39,4 +47,10 @@ jobs:
       # Fails if any throughput falls below half of docs/perf-baseline.txt. Until that file
       # is committed, the numbers are recorded and nothing is compared.
       - name: Run the bench and compare
-        run: bash scripts/perf-check.sh target/release/tpt-filesystem-bench docs/perf-baseline.txt 0.5
+        run: |
+          bash scripts/perf-check.sh target/release/tpt-filesystem-bench docs/perf-baseline.txt 0.5 | tee "$RUNNER_TEMP/bench.txt"
+      # The numbers also go on the run's summary page, where they are easy to copy.
+      - name: Put the numbers on the run summary
+        if: always()
+        run: |
+          { echo '```'; cat "$RUNNER_TEMP/bench.txt" 2>/dev/null || echo "no output"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
