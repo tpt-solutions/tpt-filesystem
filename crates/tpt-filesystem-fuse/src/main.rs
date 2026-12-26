@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `tpt-filesystem-fuse`: mounts a tpt-filesystem image.
 //!
-//! Usage: `tpt-filesystem-fuse [--allow-other] IMAGE MOUNTPOINT`
+//! Usage: `tpt-filesystem-fuse [--allow-other] [--no-verify] IMAGE MOUNTPOINT`
 //!
 //! The mount runs in the foreground until it is unmounted (`fusermount -u MOUNTPOINT`, or
 //! `umount MOUNTPOINT` as root). Unmounting syncs the volume before the image is released.
@@ -9,6 +9,11 @@
 //!
 //! `--allow-other` lets users other than the mounting one use the mount. The filesystem then
 //! enforces its own permissions, as usual. Without it the kernel refuses other users outright.
+//!
+//! By default the mount verifies every data checksum before it serves anything, and prints
+//! each damaged block to stderr. The mount still proceeds, so the damage can be read around
+//! and repaired with `tpt-filesystem-scrub --repair`. The check reads the whole image, so
+//! `--no-verify` skips it for a faster mount.
 
 use std::process::ExitCode;
 
@@ -29,13 +34,26 @@ fn main() -> ExitCode {
             .unwrap_or(0)
     }
 
+    const USAGE: &str = "usage: tpt-filesystem-fuse [--allow-other] [--no-verify] IMAGE MOUNTPOINT";
+    /// How many damaged blocks to list on stderr at mount; the rest are counted.
+    const LISTED_ERRORS: usize = 10;
+
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let allow_other = args.first().is_some_and(|a| a == "--allow-other");
-    if allow_other {
+    let mut allow_other = false;
+    let mut verify = true;
+    while let Some(flag) = args.first().filter(|a| a.starts_with("--")).cloned() {
+        match flag.as_str() {
+            "--allow-other" => allow_other = true,
+            "--no-verify" => verify = false,
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::FAILURE;
+            }
+        }
         args.remove(0);
     }
     let [image, mountpoint] = args.as_slice() else {
-        eprintln!("usage: tpt-filesystem-fuse [--allow-other] IMAGE MOUNTPOINT");
+        eprintln!("{USAGE}");
         return ExitCode::FAILURE;
     };
 
@@ -46,7 +64,23 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut vol = match Volume::open(dev) {
+    let opened = if verify {
+        Volume::open_verified(dev).map(|(vol, report)| {
+            if !report.is_clean() {
+                eprintln!(
+                    "warning: {image}: {} damaged blocks found at mount; the mount continues. Repair with tpt-filesystem-scrub --repair",
+                    report.errors.len()
+                );
+                for error in report.errors.iter().take(LISTED_ERRORS) {
+                    eprintln!("warning: block {}: {}", error.block, error.kind);
+                }
+            }
+            vol
+        })
+    } else {
+        Volume::open(dev)
+    };
+    let mut vol = match opened {
         Ok(vol) => vol,
         Err(e) => {
             eprintln!("cannot mount {image}: {e}");

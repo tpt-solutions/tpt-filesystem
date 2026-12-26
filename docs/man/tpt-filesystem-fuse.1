@@ -3,10 +3,18 @@
 tpt-filesystem-fuse \- mount a tpt-filesystem image through FUSE
 .SH SYNOPSIS
 .B tpt-filesystem-fuse
+[\fB\-\-allow\-other\fR] [\fB\-\-no\-verify\fR]
 \fIIMAGE\fR \fIMOUNTPOINT\fR
 .SH DESCRIPTION
 Mounts the default subvolume of \fIIMAGE\fR at \fIMOUNTPOINT\fR. The driver speaks the kernel
 FUSE protocol (ABI 7.31) directly. Mounting needs Linux with \fI/dev/fuse\fR and root.
+.PP
+Before serving anything, the mount verifies every data checksum. Each damaged block is printed to
+standard error, and the mount continues: reads of a damaged block fail with an I/O error. Repair
+the image with \fItpt-filesystem-scrub \-\-repair\fR after unmounting. The check reads the whole
+image, so \fB\-\-no\-verify\fR skips it for a faster mount.
+.PP
+\fB\-\-allow\-other\fR lets users other than the mounting one use the mount.
 .PP
 The mount has run on one Linux kernel only (6.18, under WSL2). On any other host, run
 \fIscripts/fuse-smoke.sh\fR on a scratch image first.
