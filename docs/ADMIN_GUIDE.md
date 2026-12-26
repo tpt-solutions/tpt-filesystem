@@ -32,6 +32,11 @@ Mounting or opening the image replays the intent log automatically. Changes made
 last `sync` or `commit` are lost, and nothing is half-applied. Run `fsck` once to confirm,
 especially if the host had storage errors.
 
+A torn last record is normal after a crash and is not reported. If the intent log's header is
+itself damaged, mount discards the whole log, and `fsck` reports that changes were lost
+("intent log header is damaged"). Nothing can recover them from the image. Say so in your
+incident notes, and restore from a copy if one exists.
+
 ### After an I/O error
 
 A device error during a write stops the operation and returns an error. The image stays
