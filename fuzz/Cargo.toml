@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Coverage-guided fuzzing for tpt-filesystem-core (libFuzzer via cargo-fuzz).
+#
+# This is a separate workspace on purpose. libfuzzer-sys is `(MIT OR Apache-2.0) AND NCSA`,
+# which is not MIT-electable, so the MIT-only dependency gate (`cargo deny check licenses`)
+# must not see it. Nothing here ships: no shipped crate depends on this one.
+#
+# Run from this directory with a nightly toolchain and clang:
+#   cargo +nightly fuzz run image_damage -- -max_total_time=600
+
+[package]
+name = "tpt-filesystem-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tpt-filesystem-core = { path = "../crates/tpt-filesystem-core" }
+
+[[bin]]
+name = "image_damage"
+path = "fuzz_targets/image_damage.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raw_image"
+path = "fuzz_targets/raw_image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream_receive"
+path = "fuzz_targets/stream_receive.rs"
+test = false
+doc = false
+bench = false
+
+# Not a member of the main workspace (see the comment at the top).
+[workspace]

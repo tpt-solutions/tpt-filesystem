@@ -11,6 +11,8 @@ members = [
     "crates/tpt-fs",
     "crates/tpt-filesystem-fuse",
 ]
+# The fuzz harness is its own workspace; see fuzz/Cargo.toml.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"
