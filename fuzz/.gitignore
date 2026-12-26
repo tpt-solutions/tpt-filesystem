@@ -1,0 +1,4 @@
+# Build output of the fuzz workspace (its own Cargo workspace, outside the root one).
+/target
+# Inputs the fuzzer saved when it found a crash or timeout. CI uploads these as artifacts.
+/artifacts
