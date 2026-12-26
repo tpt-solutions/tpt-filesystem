@@ -235,7 +235,10 @@ fn errors_name_the_command_and_the_subvolume() {
     let _ = std::fs::remove_file(&stream);
     assert_eq!(second.status.code(), Some(1));
     let text = String::from_utf8_lossy(&second.stderr);
-    assert!(text.contains("cannot receive copy: file exists"), "{text}");
+    assert!(
+        text.contains("cannot receive copy: an entry with that name already exists"),
+        "{text}"
+    );
 }
 
 #[test]

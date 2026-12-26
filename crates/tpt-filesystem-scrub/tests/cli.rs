@@ -33,6 +33,11 @@ impl Drop for TempImage {
 
 /// Writes an image with one 10 KiB file, and returns the physical block of its first block.
 fn make_image(path: &Path) -> u64 {
+    make_image_with(path, false)
+}
+
+/// As [`make_image`], and with `snapshot`, a snapshot of the file taken before the commit.
+fn make_image_with(path: &Path, snapshot: bool) -> u64 {
     let mut dev = FileDevice::create(path, 1 << 20).unwrap();
     format(
         &mut dev,
@@ -51,6 +56,9 @@ fn make_image(path: &Path) -> u64 {
         .create(ROOT_INODE, "data", FileType::Regular, 0o644, 0)
         .unwrap();
     vol.write(file, 0, &[0x77; 10 * 1024], 0).unwrap();
+    if snapshot {
+        vol.snapshot("before").unwrap();
+    }
     vol.commit().unwrap();
     let mut store = BlockStore::open(vol.into_device()).unwrap();
     extent::lookup(&mut store, 1, file, 0)
@@ -64,6 +72,24 @@ fn scrub(path: &Path) -> Output {
         .arg(path)
         .output()
         .unwrap()
+}
+
+fn scrub_repair(path: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tpt-filesystem-scrub"))
+        .arg("--repair")
+        .arg(path)
+        .output()
+        .unwrap()
+}
+
+/// Flips every bit of one byte inside a physical block, so its checksum fails.
+fn damage_block(path: &Path, physical: u64) {
+    let mut dev = FileDevice::open(path).unwrap();
+    let offset = physical * 1024 + 9;
+    let mut byte = [0u8; 1];
+    dev.read_at(offset, &mut byte).unwrap();
+    byte[0] ^= 0xFF;
+    dev.write_at(offset, &byte).unwrap();
 }
 
 #[test]
@@ -84,14 +110,7 @@ fn clean_image_exits_zero() {
 fn damaged_image_exits_two_and_names_the_block() {
     let image = TempImage::new("damaged");
     let physical = make_image(image.path());
-
-    let mut dev = FileDevice::open(image.path()).unwrap();
-    let offset = physical * 1024 + 9;
-    let mut byte = [0u8; 1];
-    dev.read_at(offset, &mut byte).unwrap();
-    byte[0] ^= 0xFF;
-    dev.write_at(offset, &byte).unwrap();
-    drop(dev);
+    damage_block(image.path(), physical);
 
     let out = scrub(image.path());
     assert_eq!(out.status.code(), Some(2));
@@ -115,4 +134,36 @@ fn wrong_argument_count_exits_one() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn repair_rewrites_a_damaged_block_from_a_snapshot() {
+    let image = TempImage::new("repair-ok");
+    let physical = make_image_with(image.path(), true);
+    damage_block(image.path(), physical);
+
+    let out = scrub_repair(image.path());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(
+        stdout.contains("repaired 1 blocks, 0 unrepairable"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("no errors"), "{stdout}");
+
+    // A plain scrub afterwards also passes, so the repair was committed.
+    assert_eq!(scrub(image.path()).status.code(), Some(0));
+}
+
+#[test]
+fn repair_without_a_good_copy_exits_two() {
+    let image = TempImage::new("repair-none");
+    let physical = make_image(image.path());
+    damage_block(image.path(), physical);
+
+    let out = scrub_repair(image.path());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(2), "{stdout}");
+    assert!(stdout.contains("no good copy in any snapshot"), "{stdout}");
+    assert!(stdout.contains("1 errors found"), "{stdout}");
 }

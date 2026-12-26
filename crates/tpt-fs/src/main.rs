@@ -38,6 +38,8 @@
 //!
 //! Exit status: 0 on success, 1 on any error (the message goes to stderr).
 
+#![forbid(unsafe_code)]
+
 use std::fs::OpenOptions;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
