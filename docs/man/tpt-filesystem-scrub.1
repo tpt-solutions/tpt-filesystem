@@ -3,7 +3,7 @@
 tpt-filesystem-scrub \- verify every metadata node and data checksum in an image
 .SH SYNOPSIS
 .B tpt-filesystem-scrub
-[\fB\-\-repair\fR]
+[\fB\-\-repair\fR [\fB\-\-log\fR \fIFILE\fR]]
 \fIIMAGE\fR
 .SH DESCRIPTION
 Reads every tree node and every mapped data block of \fIIMAGE\fR and verifies its checksum.
@@ -12,6 +12,10 @@ Each damaged block is printed. The scan continues past damage, so every failure 
 With \fB\-\-repair\fR, each damaged data block of the default subvolume is first rewritten
 from the first snapshot copy that verifies, and the change is committed. The image is then
 scrubbed again, so the exit status describes what is left. Metadata damage is not repaired.
+.PP
+With \fB\-\-log\fR \fIFILE\fR (only with \fB\-\-repair\fR), each block repaired and each block with
+no good copy is appended to \fIFILE\fR, with a line for the pass. Each line starts with the time
+in nanoseconds since the Unix epoch and the image path, as \fItpt-filesystem-fsck \-\-log\fR writes them.
 .PP
 Opening the image replays a pending intent log, which writes to the image. Run the command
 on an unmounted image.

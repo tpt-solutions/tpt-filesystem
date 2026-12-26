@@ -167,3 +167,72 @@ fn repair_without_a_good_copy_exits_two() {
     assert!(stdout.contains("no good copy in any snapshot"), "{stdout}");
     assert!(stdout.contains("1 errors found"), "{stdout}");
 }
+
+/// Runs `tpt-filesystem-scrub` with the given arguments, and returns the output.
+fn scrub_args(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tpt-filesystem-scrub"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// A log file path unique to this test process, removed before use.
+fn log_path(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("tpt-scrub-{name}-{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+#[test]
+fn repair_appends_each_repaired_block_to_the_log() {
+    let image = TempImage::new("log-repaired");
+    let physical = make_image_with(image.path(), true);
+    damage_block(image.path(), physical);
+    let log = log_path("repaired");
+
+    let out = scrub_args(&[
+        "--repair",
+        "--log",
+        log.to_str().unwrap(),
+        image.path().to_str().unwrap(),
+    ]);
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_file(&log);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(text.contains("repaired: inode"), "{text}");
+    assert!(text.contains("from a snapshot"), "{text}");
+    assert!(text.contains("pass: 1 repaired, 0 unrepairable"), "{text}");
+}
+
+#[test]
+fn repair_logs_a_block_with_no_good_copy_as_unrepairable() {
+    let image = TempImage::new("log-unrepairable");
+    let physical = make_image(image.path());
+    damage_block(image.path(), physical);
+    let log = log_path("unrepairable");
+
+    let out = scrub_args(&[
+        "--repair",
+        "--log",
+        log.to_str().unwrap(),
+        image.path().to_str().unwrap(),
+    ]);
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_file(&log);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text.contains("unrepairable: inode"), "{text}");
+    assert!(text.contains("pass: 0 repaired, 1 unrepairable"), "{text}");
+}
+
+#[test]
+fn log_without_repair_is_refused() {
+    let image = TempImage::new("log-no-repair");
+    make_image(image.path());
+    let out = scrub_args(&["--log", "unused.log", image.path().to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+}
