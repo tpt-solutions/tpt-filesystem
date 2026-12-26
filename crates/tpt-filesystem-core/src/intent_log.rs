@@ -85,19 +85,20 @@ impl IntentLog {
 
     /// Opens the log at `offset` and scans it for committed transactions.
     ///
-    /// A damaged header discards the log: the returned list is empty and the log is
-    /// reinitialized. Changes that were only in the log are lost in that case.
+    /// The third value is true when the header was damaged. The log is then discarded: the
+    /// list of transactions is empty and the log is reinitialized. Changes that were only in
+    /// the log are lost in that case, so the caller should report it.
     pub fn open<D: BlockDevice>(
         dev: &mut D,
         offset: u64,
         capacity: u64,
         alg: ChecksumAlgorithm,
-    ) -> Result<(Self, Vec<LoggedTxn>)> {
+    ) -> Result<(Self, Vec<LoggedTxn>, bool)> {
         let mut header = [0u8; HEADER_LEN as usize];
         dev.read_at(offset, &mut header)?;
         if get_u64(&header, 0) != INTLOG_MAGIC || get_u32(&header, LOG_ALG) != alg as u32 {
             let log = Self::format(dev, offset, capacity, alg, 0)?;
-            return Ok((log, Vec::new()));
+            return Ok((log, Vec::new(), true));
         }
 
         let start_seq = get_u64(&header, LOG_START_SEQ);
@@ -109,7 +110,7 @@ impl IntentLog {
             next_seq: scan.last_seq.map_or(start_seq, |seq| seq + 1),
             alg,
         };
-        Ok((log, scan.txns))
+        Ok((log, scan.txns, false))
     }
 
     /// Returns true if `bytes` more can be appended without a checkpoint.
@@ -385,7 +386,8 @@ mod tests {
         let seq = log.allocate_seq();
         log.append_node(&mut dev, seq, 31, &[2u8; 64]).unwrap();
 
-        let (reopened, txns) = IntentLog::open(&mut dev, 0, 2048, alg).unwrap();
+        let (reopened, txns, discarded) = IntentLog::open(&mut dev, 0, 2048, alg).unwrap();
+        assert!(!discarded);
         assert_eq!(txns.len(), 1);
         assert_eq!(txns[0].base_seq, 5);
         assert_eq!(txns[0].root, 30);
@@ -411,7 +413,20 @@ mod tests {
         log.append_commit(&mut dev, seq, 12, 0).unwrap();
         log.reset(&mut dev).unwrap();
 
-        let (_, txns) = IntentLog::open(&mut dev, 0, 2048, alg).unwrap();
+        let (_, txns, discarded) = IntentLog::open(&mut dev, 0, 2048, alg).unwrap();
         assert!(txns.is_empty());
+        assert!(!discarded, "a reset log is intact, not damaged");
+    }
+
+    #[test]
+    fn damaged_header_is_reported_as_discarded() {
+        let alg = ChecksumAlgorithm::Crc32c;
+        let mut dev = MemDevice::new(4096);
+        IntentLog::format(&mut dev, 0, 2048, alg, 1).unwrap();
+        dev.write_at(0, &[0u8; 8]).unwrap();
+
+        let (_, txns, discarded) = IntentLog::open(&mut dev, 0, 2048, alg).unwrap();
+        assert!(txns.is_empty());
+        assert!(discarded);
     }
 }

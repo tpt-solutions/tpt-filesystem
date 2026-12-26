@@ -68,6 +68,16 @@ fn decode_ptr(value: &[u8]) -> Result<u64> {
     Ok(u64::from_le_bytes(bytes))
 }
 
+/// What [`BlockStore::open`] did with the intent log. Checked by `fsck`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Recovery {
+    /// The log header was damaged, so the log was discarded. Changes that were only in the
+    /// log are lost, and the image may be older than the last acknowledged sync.
+    pub log_discarded: bool,
+    /// Committed transactions replayed at mount.
+    pub replayed: usize,
+}
+
 /// Copy-on-write block store over a device.
 pub struct BlockStore<D: BlockDevice> {
     dev: D,
@@ -86,6 +96,8 @@ pub struct BlockStore<D: BlockDevice> {
     /// Data checksum changes not yet applied to the checksum tree, by block: `Some` sets the
     /// checksum, `None` removes it. Applied in one batch by [`BlockStore::flush_checksums`].
     pending_checksums: alloc::collections::BTreeMap<u64, Option<Vec<u8>>>,
+    /// What the intent log recovery did at mount.
+    recovery: Recovery,
 }
 
 impl<D: BlockDevice> BlockStore<D> {
@@ -109,7 +121,7 @@ impl<D: BlockDevice> BlockStore<D> {
             return Err(Error::InvalidPointer);
         }
 
-        let (log, txns) = IntentLog::open(
+        let (log, txns, log_discarded) = IntentLog::open(
             &mut dev,
             log_block * bs,
             sb.intent_log_bytes,
@@ -132,12 +144,17 @@ impl<D: BlockDevice> BlockStore<D> {
             cache: BlockCache::new(cache_blocks),
             extent_cache: extent::LookupCache::default(),
             pending_checksums: Default::default(),
+            recovery: Recovery {
+                log_discarded,
+                replayed: 0,
+            },
         };
 
         // Replay transactions built on the superblock we read. Older ones are already
         // reflected in a later superblock.
         let base = store.sb.transaction_seq;
         let replay: Vec<LoggedTxn> = txns.into_iter().filter(|t| t.base_seq == base).collect();
+        store.recovery.replayed = replay.len();
         for txn in &replay {
             for (ptr, image) in &txn.nodes {
                 store.check_node_ptr(*ptr)?;
@@ -194,6 +211,11 @@ impl<D: BlockDevice> BlockStore<D> {
             used.extend(extent.physical..end);
         }
         Ok(())
+    }
+
+    /// Returns what the intent log recovery did when this store was mounted.
+    pub fn recovery(&self) -> Recovery {
+        self.recovery
     }
 
     /// Returns the superblock as of the last checkpoint.

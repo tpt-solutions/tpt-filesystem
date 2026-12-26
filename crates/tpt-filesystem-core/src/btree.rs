@@ -300,6 +300,129 @@ pub fn get<S: NodeStore>(store: &mut S, tree: &Tree, key: Key) -> Result<Option<
 ///
 /// Returns [`Error::ValueTooLarge`] if `value` exceeds [`max_value_len`].
 pub fn insert<S: NodeStore>(store: &mut S, tree: &mut Tree, key: Key, value: &[u8]) -> Result<()> {
+    insert_unchecked(store, tree, key, value)?;
+    debug_assert_invariants(store, tree);
+    Ok(())
+}
+
+/// Removes `key` from `tree`. Returns `true` if the key was present.
+pub fn delete<S: NodeStore>(store: &mut S, tree: &mut Tree, key: Key) -> Result<bool> {
+    let removed = delete_unchecked(store, tree, key)?;
+    debug_assert_invariants(store, tree);
+    Ok(removed)
+}
+
+/// Why a whole-tree check failed. Read failures are kept apart from structural violations,
+/// so a device error is never reported as a broken tree.
+#[derive(Debug)]
+enum Violation {
+    /// The tree could not be read.
+    Read(Error),
+    /// A structural rule does not hold; the string names it.
+    Structure(&'static str),
+}
+
+impl From<Error> for Violation {
+    fn from(err: Error) -> Self {
+        Violation::Read(err)
+    }
+}
+
+/// Walks the whole tree and checks its structure.
+///
+/// Checked: keys strictly ascend inside every node; no internal node is empty; every leaf is
+/// at the same depth; and each child's keys lie in the range its parent gives it: from its
+/// separator (for every child but the first, which inherits the parent's lower bound) up to
+/// the next separator. Every node is read through its checksum, as in [`get`].
+///
+/// Returns [`Error::CorruptNode`] for a structural violation, and the read error otherwise.
+/// This walks the whole tree, so it costs O(tree size).
+pub fn check_invariants<S: NodeStore>(store: &mut S, tree: &Tree) -> Result<()> {
+    match walk_invariants(store, tree) {
+        Ok(()) => Ok(()),
+        Err(Violation::Read(err)) => Err(err),
+        Err(Violation::Structure(_)) => Err(Error::CorruptNode),
+    }
+}
+
+fn walk_invariants<S: NodeStore>(
+    store: &mut S,
+    tree: &Tree,
+) -> core::result::Result<(), Violation> {
+    if tree.is_empty() {
+        return Ok(());
+    }
+    let mut leaf_depth = None;
+    check_node(store, tree.root, 0, None, None, &mut leaf_depth)
+}
+
+fn check_node<S: NodeStore>(
+    store: &mut S,
+    ptr: u64,
+    depth: usize,
+    lo: Option<Key>,
+    hi: Option<Key>,
+    leaf_depth: &mut Option<usize>,
+) -> core::result::Result<(), Violation> {
+    let (node, _) = read_node(store, ptr)?;
+    let in_range = |k: Key| lo.is_none_or(|l| k >= l) && hi.is_none_or(|h| k < h);
+    match node {
+        Node::Leaf(items) => {
+            if items.is_empty() {
+                return Err(Violation::Structure("empty leaf"));
+            }
+            match leaf_depth {
+                Some(d) if *d != depth => {
+                    return Err(Violation::Structure("leaves differ in depth"));
+                }
+                _ => *leaf_depth = Some(depth),
+            }
+            if items.windows(2).any(|w| w[0].0 >= w[1].0) {
+                return Err(Violation::Structure("leaf keys are not strictly ascending"));
+            }
+            if items.iter().any(|(k, _)| !in_range(*k)) {
+                return Err(Violation::Structure("leaf key outside its parent's range"));
+            }
+            Ok(())
+        }
+        Node::Internal(children) => {
+            if children.is_empty() {
+                return Err(Violation::Structure("internal node with no children"));
+            }
+            if children.windows(2).any(|w| w[0].0 >= w[1].0) {
+                return Err(Violation::Structure(
+                    "separators are not strictly ascending",
+                ));
+            }
+            for (i, &(sep, child)) in children.iter().enumerate() {
+                let child_lo = if i == 0 { lo } else { Some(sep) };
+                let child_hi = children.get(i + 1).map(|c| c.0).or(hi);
+                check_node(store, child, depth + 1, child_lo, child_hi, leaf_depth)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Debug builds check the whole tree after every mutation. Only a structural violation
+/// panics. A read failure, such as an injected I/O error or a damaged node, is not a broken
+/// tree and is ignored here; the operation's own result already reports it.
+#[cfg(debug_assertions)]
+fn debug_assert_invariants<S: NodeStore>(store: &mut S, tree: &Tree) {
+    if let Err(Violation::Structure(what)) = walk_invariants(store, tree) {
+        panic!("B-tree invariant violated: {what} (root {})", tree.root);
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn debug_assert_invariants<S: NodeStore>(_store: &mut S, _tree: &Tree) {}
+
+fn insert_unchecked<S: NodeStore>(
+    store: &mut S,
+    tree: &mut Tree,
+    key: Key,
+    value: &[u8],
+) -> Result<()> {
     if value.len() > max_value_len(store.block_size()) {
         return Err(Error::ValueTooLarge);
     }
@@ -400,8 +523,7 @@ enum Removed {
     Empty,
 }
 
-/// Removes `key` from `tree`. Returns `true` if the key was present.
-pub fn delete<S: NodeStore>(store: &mut S, tree: &mut Tree, key: Key) -> Result<bool> {
+fn delete_unchecked<S: NodeStore>(store: &mut S, tree: &mut Tree, key: Key) -> Result<bool> {
     if tree.is_empty() {
         return Ok(false);
     }
@@ -926,5 +1048,91 @@ mod tests {
             insert(&mut store, &mut tree, 1, &big),
             Err(Error::ValueTooLarge)
         );
+    }
+
+    /// Writes one node straight to the store, bypassing the tree code, so a test can build a
+    /// tree that the tree code would never produce.
+    fn write_raw(store: &mut BlockStore<MemDevice>, tree_type: u64, node: &Node) -> u64 {
+        let meta = NodeMeta {
+            tree_type,
+            transaction_seq: store.write_seq(),
+        };
+        let bytes = encode(node, meta, 512, ChecksumAlgorithm::Crc32c).unwrap();
+        store.write_new_block(&bytes).unwrap()
+    }
+
+    #[test]
+    fn invariant_check_accepts_a_random_workload_after_every_step() {
+        // Small blocks force many splits, merges and redistributions. Every step is checked
+        // with the whole-tree walk, not only the debug assertion inside insert and delete.
+        let mut store = new_store(512, 4 * 1024 * 1024);
+        let mut tree = Tree::empty(7);
+        let mut model = alloc::collections::BTreeMap::new();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for step in 0..3000u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let key = Key::from(seed % 700);
+            if seed % 5 < 3 || model.is_empty() {
+                let len = (seed >> 20) as usize % 40;
+                let v = alloc::vec![(key % 251) as u8; len];
+                insert(&mut store, &mut tree, key, &v).unwrap();
+                model.insert(key, v);
+            } else {
+                let removed = delete(&mut store, &mut tree, key).unwrap();
+                assert_eq!(removed, model.remove(&key).is_some(), "step {step}");
+            }
+            check_invariants(&mut store, &tree).unwrap_or_else(|e| panic!("step {step}: {e:?}"));
+        }
+        for (k, v) in &model {
+            assert_eq!(
+                get(&mut store, &tree, *k).unwrap().as_deref(),
+                Some(v.as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn invariant_check_rejects_a_key_outside_its_parents_range() {
+        let mut store = new_store(512, 256 * 1024);
+        let left = write_raw(&mut store, 7, &Node::Leaf(alloc::vec![(20, b"a".to_vec())]));
+        let right = write_raw(&mut store, 7, &Node::Leaf(alloc::vec![(30, b"b".to_vec())]));
+        // The separator says the right child starts at 10, so the left child must hold keys
+        // below 10. Its key 20 breaks that.
+        let root = write_raw(
+            &mut store,
+            7,
+            &Node::Internal(alloc::vec![(0, left), (10, right)]),
+        );
+        let tree = Tree::from_root(root, 7);
+        assert_eq!(check_invariants(&mut store, &tree), Err(Error::CorruptNode));
+    }
+
+    #[test]
+    fn invariant_check_rejects_leaves_at_different_depths() {
+        let mut store = new_store(512, 256 * 1024);
+        let shallow = write_raw(&mut store, 7, &Node::Leaf(alloc::vec![(1, b"a".to_vec())]));
+        let deep_leaf = write_raw(&mut store, 7, &Node::Leaf(alloc::vec![(50, b"b".to_vec())]));
+        let deep = write_raw(&mut store, 7, &Node::Internal(alloc::vec![(0, deep_leaf)]));
+        let root = write_raw(
+            &mut store,
+            7,
+            &Node::Internal(alloc::vec![(0, shallow), (10, deep)]),
+        );
+        let tree = Tree::from_root(root, 7);
+        assert_eq!(check_invariants(&mut store, &tree), Err(Error::CorruptNode));
+    }
+
+    #[test]
+    fn invariant_check_reports_read_failures_as_read_failures() {
+        let mut store = new_store(512, 256 * 1024);
+        // A root that is not a block of this tree at all: the read fails, which is not a
+        // structural violation.
+        let tree = Tree::from_root(9_999_999, 7);
+        assert!(matches!(
+            walk_invariants(&mut store, &tree),
+            Err(Violation::Read(_))
+        ));
     }
 }

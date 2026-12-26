@@ -197,3 +197,29 @@ fn a_damaged_superblock_copy_is_rewritten_by_repair() {
     assert_eq!(copies, [true, true]);
     assert!(check(dev).is_empty());
 }
+
+/// Zeroes the intent log header of a committed image. The log is empty after a commit, so
+/// nothing is lost by this, but mount still has to report that the header was damaged.
+fn damage_log_header(mut dev: MemDevice) -> MemDevice {
+    use tpt_filesystem_core::block::BlockDevice;
+    use tpt_filesystem_core::superblock;
+
+    let sb = superblock::read_newest(&mut dev).unwrap();
+    dev.write_at(sb.intent_log_ptr * u64::from(sb.block_size), &[0u8; 8])
+        .unwrap();
+    dev
+}
+
+#[test]
+fn a_clean_image_reports_no_intent_log_problem() {
+    assert!(!check(populated()).contains(&Problem::IntentLogDiscarded));
+}
+
+#[test]
+fn a_damaged_intent_log_header_is_reported() {
+    let problems = check(damage_log_header(populated()));
+    assert!(
+        problems.contains(&Problem::IntentLogDiscarded),
+        "{problems:?}"
+    );
+}

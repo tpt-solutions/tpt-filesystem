@@ -42,6 +42,9 @@ pub enum Problem {
         /// Copy slot: 0 or 1.
         slot: usize,
     },
+    /// The intent log header was damaged, so mount discarded the log. Any change that was
+    /// only in the log is lost. Nothing can recover it from the image.
+    IntentLogDiscarded,
     /// A subvolume has no root directory.
     RootMissing {
         /// Subvolume id.
@@ -193,6 +196,10 @@ impl core::fmt::Display for Problem {
             Problem::SuperblockCopyDamaged { slot } => {
                 write!(f, "superblock copy {slot} is damaged")
             }
+            Problem::IntentLogDiscarded => write!(
+                f,
+                "intent log header is damaged: the log was discarded at mount, so changes that were only in it are lost"
+            ),
             Problem::RootMissing { subvolume } => {
                 write!(f, "subvolume {subvolume}: root directory missing")
             }
@@ -338,6 +345,7 @@ pub fn check<D: BlockDevice>(store: &mut BlockStore<D>) -> Result<FsckReport> {
     };
 
     check_superblock_copies(store, &mut report)?;
+    check_intent_log(store, &mut report);
 
     let mut ids = Vec::new();
     ids.push(DEFAULT_ID);
@@ -379,6 +387,15 @@ fn check_superblock_copies<D: BlockDevice>(
         }
     }
     Ok(())
+}
+
+/// Reports a discarded intent log. Mount has already replayed or reset the log, so the only
+/// state left to see is what recovery recorded. A torn last record is normal after a crash
+/// and is not reported: it is an uncommitted sync, so nothing acknowledged is lost.
+fn check_intent_log<D: BlockDevice>(store: &BlockStore<D>, report: &mut FsckReport) {
+    if store.recovery().log_discarded {
+        report.problems.push(Problem::IntentLogDiscarded);
+    }
 }
 
 fn check_subvolume<D: BlockDevice>(
