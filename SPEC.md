@@ -371,7 +371,7 @@ Independent namespaces with their own directory/inode/extent trees (entries in t
 
 ### Primary: FUSE driver (`MIT OR Apache-2.0`, main repository)
 
-Uses the `fuser` crate (MIT). Translates FUSE operations into core API calls; works on any Linux with FUSE; no kernel module; some userspace overhead.
+Speaks the kernel FUSE protocol directly, with no FUSE library (DEPENDENCIES.md). Translates FUSE operations into core API calls; works on any Linux with FUSE; no kernel module; some userspace overhead.
 
 ### Secondary: kernel module (separate repository, GPLv2)
 
@@ -446,7 +446,7 @@ Every dependency must be MIT-electable; we elect MIT.
 | bitflags | MIT OR Apache-2.0 | Bit flag types |
 | log | MIT OR Apache-2.0 | Logging facade |
 | spin | MIT | Synchronization primitives (no_std) |
-| fuser | MIT | FUSE userspace library |
+| fuser | MIT | Dropped (2026-11-26): the FUSE driver speaks the kernel protocol directly, so no FUSE library is used (DEPENDENCIES.md) |
 | clap | MIT OR Apache-2.0 | CLI parsing |
 | serde / serde_json | MIT OR Apache-2.0 | Serialization / JSON output |
 | uuid | Apache-2.0 OR MIT | UUID generation |
@@ -454,11 +454,11 @@ Every dependency must be MIT-electable; we elect MIT.
 | crc32c | Apache-2.0 OR MIT | CRC32C checksums |
 | sha2 | MIT OR Apache-2.0 | SHA-256 checksums (optional) |
 | lz4_flex | MIT | LZ4 compression |
-| zstd | BSD-3-Clause (checked 2026-11-26; not MIT) | Zstd compression (needs a policy decision before use) |
+| zstd | BSD-3-Clause (checked 2026-11-26; not MIT) | Not used. Decision (2026-12-27): excluded, because it is not MIT-electable (DEPENDENCIES.md) |
 | rayon | MIT OR Apache-2.0 | Parallel processing |
 | tempfile | MIT OR Apache-2.0 | Test fixtures |
 
-Licenses on this table were checked against crate metadata on 2026-11-26. All match except `zstd`: its crate is `BSD-3-Clause` alone, not MIT, so the MIT-only policy in `deny.toml` rejects it. Using it needs a policy decision. See DEPENDENCIES.md and TODO.md.
+Licenses on this table were checked against crate metadata on 2026-11-26. All match except `zstd`: its crate is `BSD-3-Clause` alone, not MIT, so the MIT-only policy in `deny.toml` rejects it. Decision (2026-12-27): zstd is not used. If compression is designed later, it starts from `lz4_flex` (SPEC B38). See DEPENDENCIES.md and TODO.md.
 
 Forbidden: Apache-2.0-only, GPL, AGPL, CDDL, and patent-retaliation terms we cannot satisfy. `blake3` is excluded (CC0 OR Apache-2.0, no MIT option).
 
