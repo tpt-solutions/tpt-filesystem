@@ -69,7 +69,7 @@ fn only_root_creates_device_nodes() {
     vol.set_credentials(USER);
     assert_eq!(
         vol.mknod(ROOT_INODE, "tty", FileType::CharDevice, 0o600, 1, 1),
-        Err(Error::PermissionDenied)
+        Err(Error::NotPermitted)
     );
     // FIFOs and sockets are open to ordinary users.
     vol.mknod(ROOT_INODE, "pipe", FileType::Fifo, 0o600, 0, 1)

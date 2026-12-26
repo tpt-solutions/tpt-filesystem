@@ -8,6 +8,7 @@
 //! layout constants, the byte-addressed block device trait, and the superblock with
 //! redundant A/B copies. B-tree, CoW, allocator, intent log, and mkfs are not done yet.
 
+#![forbid(unsafe_code)]
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;

@@ -31,10 +31,17 @@ use crate::refcount;
 use crate::scrub::{self, ScrubReport};
 use crate::store::{BlockStore, tree_id};
 use crate::subvolume::{self, DEFAULT_ID};
+use crate::superblock;
 
 /// One inconsistency found by the checker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Problem {
+    /// A superblock copy does not decode or fails its checksum. The image still mounts from
+    /// the other copy.
+    SuperblockCopyDamaged {
+        /// Copy slot: 0 or 1.
+        slot: usize,
+    },
     /// A subvolume has no root directory.
     RootMissing {
         /// Subvolume id.
@@ -183,6 +190,9 @@ pub enum Problem {
 impl core::fmt::Display for Problem {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Problem::SuperblockCopyDamaged { slot } => {
+                write!(f, "superblock copy {slot} is damaged")
+            }
             Problem::RootMissing { subvolume } => {
                 write!(f, "subvolume {subvolume}: root directory missing")
             }
@@ -327,6 +337,8 @@ pub fn check<D: BlockDevice>(store: &mut BlockStore<D>) -> Result<FsckReport> {
         ..FsckReport::default()
     };
 
+    check_superblock_copies(store, &mut report)?;
+
     let mut ids = Vec::new();
     ids.push(DEFAULT_ID);
     for record in subvolume::list(store)? {
@@ -350,6 +362,23 @@ pub fn check<D: BlockDevice>(store: &mut BlockStore<D>) -> Result<FsckReport> {
     check_checksums(store, &mapped, &mut report)?;
     check_accounting(store, &mut report)?;
     Ok(report)
+}
+
+/// Reports each superblock copy that does not decode. Reads the device directly, because
+/// the store keeps only the newest copy in memory.
+fn check_superblock_copies<D: BlockDevice>(
+    store: &mut BlockStore<D>,
+    report: &mut FsckReport,
+) -> Result<()> {
+    let valid = superblock::copy_status(store.device_mut())?;
+    for (slot, ok) in valid.into_iter().enumerate() {
+        if !ok {
+            report
+                .problems
+                .push(Problem::SuperblockCopyDamaged { slot });
+        }
+    }
+    Ok(())
 }
 
 fn check_subvolume<D: BlockDevice>(
@@ -642,8 +671,18 @@ pub struct RepairSummary {
 pub fn repair<D: BlockDevice>(store: &mut BlockStore<D>, now: u64) -> Result<RepairSummary> {
     let before = check(store)?;
     let mut fixed = Vec::new();
+    let rewritten = if before
+        .problems
+        .iter()
+        .any(|p| matches!(p, Problem::SuperblockCopyDamaged { .. }))
+    {
+        superblock::repair_copies(store.device_mut())?
+    } else {
+        Vec::new()
+    };
     for problem in &before.problems {
         let applied = match problem {
+            Problem::SuperblockCopyDamaged { slot } => rewritten.contains(slot),
             Problem::DanglingEntry {
                 subvolume,
                 dir,

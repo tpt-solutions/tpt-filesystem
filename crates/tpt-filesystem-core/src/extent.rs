@@ -147,24 +147,34 @@ pub fn lookup<D: BlockDevice>(
 /// cached too, as `None`.
 ///
 /// The store forgets a subvolume's entries whenever that subvolume's extent tree changes, so
-/// a cached answer never outlives the tree it came from. The cache is also cleared in full
-/// when it reaches [`CACHE_CAPACITY`] entries.
+/// a cached answer never outlives the tree it came from. When the cache is full, the entry
+/// used longest ago is evicted (LRU), so a repeated lookup keeps its place.
 #[derive(Debug, Default)]
 pub struct LookupCache {
-    entries: alloc::collections::BTreeMap<(u64, u64, u64), Option<Extent>>,
+    /// Key to (last use, answer).
+    entries: alloc::collections::BTreeMap<(u64, u64, u64), (u64, Option<Extent>)>,
+    /// Last use to key. Its first entry is the least recently used.
+    order: alloc::collections::BTreeMap<u64, (u64, u64, u64)>,
+    clock: u64,
     hits: u64,
     misses: u64,
 }
 
-/// Most entries the lookup cache holds before it is cleared.
+/// Most entries the lookup cache holds before it evicts the least recently used.
 pub const CACHE_CAPACITY: usize = 4096;
 
 impl LookupCache {
-    /// The cached answer for `(subvol, ino, index)`, if there is one.
+    /// The cached answer for `(subvol, ino, index)`, if there is one. A hit becomes the most
+    /// recently used entry.
     fn get(&mut self, subvol: u64, ino: u64, index: u64) -> Option<Option<Extent>> {
-        match self.entries.get(&(subvol, ino, index)) {
-            Some(found) => {
+        let key = (subvol, ino, index);
+        match self.entries.get_mut(&key) {
+            Some((used, found)) => {
                 self.hits += 1;
+                self.order.remove(used);
+                self.clock += 1;
+                *used = self.clock;
+                self.order.insert(self.clock, key);
                 Some(*found)
             }
             None => {
@@ -175,10 +185,18 @@ impl LookupCache {
     }
 
     fn put(&mut self, key: (u64, u64, u64), found: Option<Extent>) {
-        if self.entries.len() >= CACHE_CAPACITY {
-            self.entries.clear();
+        if let Some((used, _)) = self.entries.remove(&key) {
+            self.order.remove(&used);
         }
-        self.entries.insert(key, found);
+        while self.entries.len() >= CACHE_CAPACITY {
+            let Some((_, victim)) = self.order.pop_first() else {
+                break;
+            };
+            self.entries.remove(&victim);
+        }
+        self.clock += 1;
+        self.order.insert(self.clock, key);
+        self.entries.insert(key, (self.clock, found));
     }
 
     /// Drops every entry of subvolume `subvol`.
@@ -189,8 +207,20 @@ impl LookupCache {
             .map(|(key, _)| *key)
             .collect();
         for key in doomed {
-            self.entries.remove(&key);
+            if let Some((used, _)) = self.entries.remove(&key) {
+                self.order.remove(&used);
+            }
         }
+    }
+
+    /// Number of entries currently cached.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True when nothing is cached.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     /// Hits and misses since the store was opened.
@@ -308,6 +338,52 @@ pub fn runs<D: BlockDevice>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item_fields_sit_at_their_on_disk_offsets() {
+        let extent = Extent {
+            physical: 0x0102_0304_0506_0708,
+            length: 0x1112_1314_1516_1718,
+            flags: 0x2122_2324,
+        };
+        let b = extent.encode();
+        assert_eq!(b.len(), 24, "an extent item is 24 bytes");
+        assert_eq!(
+            &b[0..8],
+            &0x0102_0304_0506_0708u64.to_le_bytes(),
+            "physical at 0"
+        );
+        assert_eq!(
+            &b[8..16],
+            &0x1112_1314_1516_1718u64.to_le_bytes(),
+            "length at 8"
+        );
+        assert_eq!(&b[16..20], &0x2122_2324u32.to_le_bytes(), "flags at 16");
+        assert_eq!(&b[20..24], &[0; 4], "bytes 20..24 are reserved and zero");
+    }
+
+    #[test]
+    fn a_full_lookup_cache_evicts_the_least_recently_used_entry() {
+        let mut cache = LookupCache::default();
+        cache.put((1, 1, 0), None);
+        for index in 1..CACHE_CAPACITY as u64 {
+            cache.put((1, 2, index), None);
+        }
+        assert_eq!(cache.len(), CACHE_CAPACITY);
+        assert!(
+            cache.get(1, 1, 0).is_some(),
+            "the oldest entry is still there"
+        );
+
+        cache.put((1, 3, 0), None);
+        assert_eq!(cache.len(), CACHE_CAPACITY, "the size stays bounded");
+        assert!(cache.get(1, 1, 0).is_some(), "the touched entry survives");
+        assert!(
+            cache.get(1, 2, 1).is_none(),
+            "the least recently used one is evicted"
+        );
+        assert!(cache.get(1, 3, 0).is_some());
+    }
 
     #[test]
     fn extent_round_trips() {

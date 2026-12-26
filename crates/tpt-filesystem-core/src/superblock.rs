@@ -231,6 +231,35 @@ pub fn read_newest<D: BlockDevice>(dev: &mut D) -> Result<Superblock> {
     best.ok_or(Error::NoValidSuperblock)
 }
 
+/// Which superblock copies decode and pass their checksum, by slot. Reads only.
+pub fn copy_status<D: BlockDevice>(dev: &mut D) -> Result<[bool; SUPERBLOCK_COPIES]> {
+    let mut valid = [false; SUPERBLOCK_COPIES];
+    for (slot, flag) in valid.iter_mut().enumerate() {
+        *flag = read_copy(dev, slot)?.is_some();
+    }
+    Ok(valid)
+}
+
+/// Rewrites every damaged copy from the newest valid copy and flushes. Returns the slots
+/// that were rewritten, which is empty when all copies are valid.
+pub fn repair_copies<D: BlockDevice>(dev: &mut D) -> Result<Vec<usize>> {
+    let valid = copy_status(dev)?;
+    if valid.iter().all(|&v| v) {
+        return Ok(Vec::new());
+    }
+    let newest = read_newest(dev)?;
+    let bytes = newest.encode()?;
+    let mut rewritten = Vec::new();
+    for (slot, &ok) in valid.iter().enumerate() {
+        if !ok {
+            dev.write_at(slot_offset(slot), &bytes)?;
+            rewritten.push(slot);
+        }
+    }
+    dev.flush()?;
+    Ok(rewritten)
+}
+
 /// Writes `sb` to every copy. Used by mkfs to create the initial superblocks.
 pub fn write_initial<D: BlockDevice>(dev: &mut D, sb: &Superblock) -> Result<()> {
     let bytes = sb.encode()?;

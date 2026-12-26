@@ -149,9 +149,15 @@ fn every_torn_write_leaves_a_mountable_consistent_image() {
             .fsck()
             .unwrap_or_else(|e| panic!("tear at write {tear}: fsck failed: {e}"));
         // Before the first durable point there is no root directory, and that is the only
-        // problem a consistency check may report for such an image.
+        // tree problem a consistency check may report for such an image. A tear inside a
+        // superblock copy leaves that copy damaged, which the check reports too; the other
+        // copy still mounts the image.
         let root_exists = vol.getattr(ROOT_INODE).unwrap().is_some();
-        let acceptable = |p: &Problem| !root_exists && matches!(p, Problem::RootMissing { .. });
+        let acceptable = |p: &Problem| match p {
+            Problem::RootMissing { .. } => !root_exists,
+            Problem::SuperblockCopyDamaged { .. } => true,
+            _ => false,
+        };
         assert!(
             report.problems.iter().all(acceptable),
             "tear at write {tear}: fsck found {:?}",
