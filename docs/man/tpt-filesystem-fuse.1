@@ -3,7 +3,7 @@
 tpt-filesystem-fuse \- mount a tpt-filesystem image through FUSE
 .SH SYNOPSIS
 .B tpt-filesystem-fuse
-[\fB\-\-allow\-other\fR] [\fB\-\-no\-verify\fR]
+[\fB\-o\fR \fIOPTIONS\fR] [\fB\-\-allow\-other\fR] [\fB\-\-no\-verify\fR] [\fB\-\-read\-only\fR]
 \fIIMAGE\fR \fIMOUNTPOINT\fR
 .SH DESCRIPTION
 Mounts the default subvolume of \fIIMAGE\fR at \fIMOUNTPOINT\fR. The driver speaks the kernel
@@ -15,6 +15,13 @@ the image with \fItpt-filesystem-scrub \-\-repair\fR after unmounting. The check
 image, so \fB\-\-no\-verify\fR skips it for a faster mount.
 .PP
 \fB\-\-allow\-other\fR lets users other than the mounting one use the mount.
+.PP
+\fB\-\-read\-only\fR mounts the filesystem read-only, and the kernel refuses every change with
+\fBEROFS\fR. Orphaned files, which are released by a read-write mount, stay as they are.
+.PP
+\fB\-o\fR takes a comma-separated list of options: \fBallow_other\fR, \fBno_verify\fR, \fBro\fR and
+\fBrw\fR. They are the same as the flags above. Later options override earlier ones, so
+\fB\-o ro,rw\fR is read-write. An unknown option is an error.
 .PP
 The mount has run on one Linux kernel only (6.18, under WSL2). On any other host, run
 \fIscripts/fuse-smoke.sh\fR on a scratch image first.

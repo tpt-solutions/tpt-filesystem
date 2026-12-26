@@ -63,6 +63,9 @@ data blocks, then updates the parents up to the root tree.
 - `commit` (checkpoint): flushes, writes the superblock to the other slot, flushes again,
   frees blocks the new root no longer reaches (SPEC B34), and resets the log.
 - A full log forces a checkpoint from inside `sync`.
+- `Volume::abort` discards everything since the last `sync` by reopening the device. Nothing
+  unsynced reaches the superblock or the log, so the reopened state is the last synced one.
+  It is refused while a file is held open, because held references are not stored on disk.
 
 A block is released only when it is reachable from the checkpointed root or was allocated
 since the last checkpoint, and is not reachable from the new root. This also frees nodes

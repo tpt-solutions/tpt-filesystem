@@ -41,6 +41,7 @@ tpt-fs disk.img subvolume snapshot nightly
 tpt-fs disk.img subvolume delete 2
 tpt-fs disk.img quota set --blocks 10000 --inodes 5000
 tpt-fs disk.img quota show
+tpt-fs disk.img snapshot list
 tpt-fs disk.img grow 1G
 ```
 
@@ -56,6 +57,7 @@ tpt-filesystem-fsck disk.img
 ```
 
 Both exit 0 when clean, 2 when they find damage, and 1 when the image cannot be opened.
+`tpt-fs IMAGE fsck` and `tpt-fs IMAGE scrub` do the same work with the same flags and output.
 
 `fsck` reports problems by kind:
 
@@ -89,8 +91,13 @@ tpt-filesystem-fsck --repair disk.img
 sudo tpt-filesystem-fuse disk.img /mnt/tpt
 ```
 
-The mount is open to every local user (`allow_other`), so each user's access follows the
-image's owners, permission bits and ACLs, as the driver checks them. Anyone who can read the
+`--read-only` (or `-o ro`) mounts read-only: the kernel refuses every change. `-o` also takes
+`allow_other`, `no_verify` and `rw`, comma-separated. `--allow-other` and `--no-verify` are the
+same as their `-o` names.
+
+By default only the user who mounted the image can use the mount. `--allow-other` (or
+`-o allow_other`) lets other local users in. Then each user's access follows the image's
+owners, permission bits and ACLs, as the driver checks them. Anyone who can read the
 image file can read the data without the mount, so protect the file itself.
 
 An open file keeps its data after it is unlinked, until the last descriptor is closed, as
@@ -165,5 +172,5 @@ block.
   subvolume too. Fsck checks their counters.
 - File attribute flags (immutable, append-only, no-dump) work through the library, through
   the FUSE flags ioctls (`lsattr` and `chattr` on a mount, checked on Linux 6.18), and
-  through `tpt-fs IMAGE attr show|set INODE`, which takes an inode number.
+  through `tpt-fs IMAGE attr show|set TARGET`, where TARGET is an inode number or a path.
 - Writes are serialized (`SharedVolume`), not parallel.
