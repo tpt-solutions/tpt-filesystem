@@ -1339,6 +1339,46 @@ impl<D: BlockDevice> Volume<D> {
         self.store.commit()
     }
 
+    /// Discards every change made since the last [`Volume::sync`] (or commit), and returns the
+    /// volume as it was at that point. The same subvolume stays mounted, and the credentials
+    /// are kept.
+    ///
+    /// Data blocks written since then are not referenced by the restored state, so they
+    /// become free space again. The volume is reopened from the device, which replays any
+    /// synced intent log, so changes that were synced are kept.
+    ///
+    /// Refused with `InvalidArgument` while a file is held open or waits for its last hold to
+    /// drop (see [`Volume::hold`]): those references are not stored on disk, so a reopen
+    /// cannot restore them. The volume is consumed on error too, as with any reopen.
+    pub fn abort(self) -> Result<Self> {
+        if !self.held.is_empty() || !self.orphans.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        let subvolume = self.subvolume;
+        let cred = self.cred;
+        let dev = self.store.into_device();
+        let mut vol = Self::open_subvolume(dev, subvolume)?;
+        vol.cred = cred;
+        Ok(vol)
+    }
+
+    /// The inode number and type at `path`, relative to the root of this subvolume. Empty
+    /// components are ignored, so `""` and `"/"` are the root. Returns `None` when a
+    /// component is missing or a non-directory is used as a directory.
+    pub fn resolve_path(&mut self, path: &str) -> Result<Option<(u64, FileType)>> {
+        let mut current = (ROOT_INODE, FileType::Directory);
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            if current.1 != FileType::Directory {
+                return Ok(None);
+            }
+            match self.lookup(current.0, part)? {
+                Some(entry) => current = (entry.inode, entry.file_type),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(current))
+    }
+
     /// Mounts the default subvolume and verifies every data checksum before returning.
     ///
     /// Metadata is verified by the mount itself, since every reachable node is read to

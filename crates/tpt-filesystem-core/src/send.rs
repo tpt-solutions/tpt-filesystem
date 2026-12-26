@@ -447,17 +447,7 @@ fn manifest_digest(manifest: &Manifest) -> Result<[u8; 32]> {
 /// Finds the inode and type at `path`. The empty path is the root. Returns `None` when a
 /// component is missing or not a directory.
 fn resolve<D: BlockDevice>(vol: &mut Volume<D>, path: &str) -> Result<Option<(u64, FileType)>> {
-    let mut current = (ROOT_INODE, FileType::Directory);
-    for part in path.split('/').filter(|p| !p.is_empty()) {
-        if current.1 != FileType::Directory {
-            return Ok(None);
-        }
-        match vol.lookup(current.0, part)? {
-            Some(entry) => current = (entry.inode, entry.file_type),
-            None => return Ok(None),
-        }
-    }
-    Ok(Some(current))
+    vol.resolve_path(path)
 }
 
 /// Splits `path` into its parent path and final name.
