@@ -134,3 +134,86 @@ fn snapshot_records_survive_remount() {
     let snap = Volume::open_subvolume(vol.into_device(), id).unwrap();
     assert_eq!(snap.subvolume_id(), id);
 }
+
+/// A snapshot taken after changes that were not committed. Those changes hold blocks that a
+/// checkpoint would free, and the snapshot must not fail for lack of them.
+#[test]
+fn a_snapshot_after_uncommitted_changes_succeeds() {
+    let mut dev = MemDevice::new(4 << 20);
+    format(
+        &mut dev,
+        &FormatOptions {
+            block_size: 4096,
+            uuid: [7; 16],
+            dir_hash_key: [8; 16],
+            creation_time: 0,
+            log_blocks: 16,
+        },
+    )
+    .unwrap();
+    let mut vol = Volume::open(dev).unwrap();
+    vol.create_root(0).unwrap();
+    let dir = vol
+        .create(ROOT_INODE, "dir", FileType::Directory, 0o755, 1)
+        .unwrap();
+    for i in 0..40u64 {
+        let file = vol
+            .create(dir, &format!("f{i}"), FileType::Regular, 0o644, 2)
+            .unwrap();
+        let data: Vec<u8> = (0..(i * 997 % 9000)).map(|b| (b * 7 + i) as u8).collect();
+        vol.write(file, 0, &data, 3).unwrap();
+    }
+    let f3 = vol.lookup(dir, "f3").unwrap().unwrap().inode;
+    let expect = vol.read(f3, 0, usize::MAX / 2).unwrap();
+    vol.snapshot("s").unwrap();
+
+    assert_eq!(vol.read(f3, 0, usize::MAX / 2).unwrap(), expect);
+    vol.commit().unwrap();
+    assert!(vol.fsck().unwrap().is_clean());
+}
+
+/// A snapshot that runs out of space leaves no subvolume behind, and the volume stays
+/// consistent after a commit and a remount.
+#[test]
+fn a_snapshot_that_runs_out_of_space_leaves_nothing_behind() {
+    let mut dev = MemDevice::new(1 << 20);
+    format(
+        &mut dev,
+        &FormatOptions {
+            block_size: 4096,
+            uuid: [9; 16],
+            dir_hash_key: [9; 16],
+            creation_time: 0,
+            log_blocks: 16,
+        },
+    )
+    .unwrap();
+    let mut vol = Volume::open(dev).unwrap();
+    vol.create_root(0).unwrap();
+    let big = vol
+        .create(ROOT_INODE, "big", FileType::Regular, 0o644, 1)
+        .unwrap();
+    // Fill the device until a little is left, so that a copy of this file cannot fit and a
+    // checkpoint still can.
+    let block = vec![0x5A; 4096];
+    let mut offset = 0u64;
+    while vol.free_blocks() > 60 {
+        vol.write(big, offset, &block, 2).unwrap();
+        offset += 4096;
+    }
+    vol.commit().unwrap();
+    let before = vol.subvolumes().unwrap().len();
+    assert_eq!(vol.snapshot("doomed"), Err(Error::NoSpace));
+    // Nothing was allocated, so a checkpoint still succeeds.
+    vol.commit().unwrap();
+    assert_eq!(
+        vol.subvolumes().unwrap().len(),
+        before,
+        "no subvolume was added"
+    );
+    assert!(vol.fsck().unwrap().is_clean());
+
+    let mut vol = Volume::open(vol.into_device()).unwrap();
+    assert_eq!(vol.subvolumes().unwrap().len(), before);
+    assert!(vol.fsck().unwrap().is_clean());
+}

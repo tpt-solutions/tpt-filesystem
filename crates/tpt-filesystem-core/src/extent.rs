@@ -71,7 +71,7 @@ impl Extent {
     }
 }
 
-fn key(ino: u64, index: u64) -> Key {
+pub(crate) fn key(ino: u64, index: u64) -> Key {
     (Key::from(ino) << 64) | Key::from(index)
 }
 

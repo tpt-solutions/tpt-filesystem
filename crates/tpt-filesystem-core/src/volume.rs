@@ -20,7 +20,7 @@ use crate::inode::{
 };
 use crate::permissions::{self, Credentials};
 use crate::quota::{self, Owner, Quota};
-use crate::refined::{FileBlock, PhysBlock};
+use crate::refined::{FileBlock, PhysBlock, RunLength};
 use crate::store::{BlockStore, tree_id};
 use crate::subvolume::{self, SubvolumeInfo};
 use crate::xattr;
@@ -1494,21 +1494,13 @@ impl<D: BlockDevice> Volume<D> {
         let id = self.new_subvolume_id(name)?;
         let source = self.subvolume;
 
-        // The inode, directory, and xattr trees are copied item for item. Their keys are
-        // inode numbers and name hashes, which the copy keeps.
-        for tree in [tree_id::INODE, tree_id::DIRECTORY, tree_id::XATTR] {
-            let from = self.store.get_tree(tree, source)?;
-            let items = btree::range(&mut self.store, &from, 0, Key::MAX)?;
-            let mut to = Tree::empty(u64::from(tree));
-            for (key, value) in items {
-                btree::insert(&mut self.store, &mut to, key, &value)?;
-            }
-            self.store.put_tree(tree, id, &to)?;
-        }
+        // Checkpoint first. Copy-on-write leaves the old nodes and blocks of recent changes
+        // allocated until a checkpoint releases them, so a copy made before one can run out of
+        // space that the checkpoint would free.
+        self.store.commit()?;
 
-        // Extents get their own data blocks, so the snapshot shares nothing with the source.
-        // Each block is copied into the new subvolume's extent tree. Copies are allocated
-        // consecutively where possible, so the copy's runs have the same shape as the source's.
+        // Every mapped block of the source, as (inode, logical block, physical block). Collected
+        // first, so the copy can check its space before it allocates anything.
         let from = self.store.get_tree(tree_id::EXTENT, source)?;
         let mut blocks = Vec::new();
         for (key, value) in btree::range(&mut self.store, &from, 0, Key::MAX)? {
@@ -1521,21 +1513,91 @@ impl<D: BlockDevice> Volume<D> {
                 ));
             }
         }
+        // The copy needs a block for each data block and for each node of the new trees, which
+        // are about as many as the source's trees have. Twice that, plus a margin, is checked
+        // before anything is allocated, so a copy that cannot fit fails with nothing taken.
+        let mut source_nodes = Vec::new();
+        for tree in [
+            tree_id::INODE,
+            tree_id::DIRECTORY,
+            tree_id::XATTR,
+            tree_id::EXTENT,
+        ] {
+            let root = self.store.get_tree(tree, source)?.root;
+            btree::collect_blocks(&mut self.store, root, &mut source_nodes)?;
+        }
+        let needed = 2 * (blocks.len() as u64 + source_nodes.len() as u64) + 8;
+        if self.store.allocator().free_blocks() < needed {
+            return Err(Error::NoSpace);
+        }
+
+        // The new trees are built here and attached only once every block is copied.
+        let mut attached = Vec::new();
+        for tree in [tree_id::INODE, tree_id::DIRECTORY, tree_id::XATTR] {
+            let from = self.store.get_tree(tree, source)?;
+            let items = btree::range(&mut self.store, &from, 0, Key::MAX)?;
+            let mut to = Tree::empty(u64::from(tree));
+            for (key, value) in items {
+                btree::insert(&mut self.store, &mut to, key, &value)?;
+            }
+            attached.push((tree, to));
+        }
+
+        // Extents get their own data blocks, so the snapshot shares nothing with the source.
+        // Each block is copied to a block near the previous copy, and consecutive copies are
+        // stored as runs, so the copy has the same shape as the source.
+        let mut extents = Tree::empty(u64::from(tree_id::EXTENT));
         let mut hint = None;
+        let mut open: Option<(u64, u64, Extent)> = None;
         for (ino, index, source_block) in blocks {
             let block = self.store.read_data_block(source_block)?;
             let physical = self.store.alloc_data_block_near(hint)?;
             self.store.write_data_block(physical, &block)?;
-            extent::set(
-                &mut self.store,
-                id,
-                ino,
-                FileBlock::new(index),
-                Extent::single(physical),
-            )?;
             hint = Some(PhysBlock::from_raw(physical.get() + 1));
+            // Extend the open run when this block follows it in both file and device.
+            open = match open {
+                Some((run_ino, start, mut run))
+                    if run_ino == ino
+                        && start + run.length.get() == index
+                        && run.physical.get() + run.length.get() == physical.get() =>
+                {
+                    run.length = run.length.checked_add(1).ok_or(Error::CorruptNode)?;
+                    Some((run_ino, start, run))
+                }
+                previous => {
+                    if let Some((run_ino, start, run)) = previous {
+                        btree::insert(
+                            &mut self.store,
+                            &mut extents,
+                            extent::key(run_ino, start),
+                            &run.encode(),
+                        )?;
+                    }
+                    Some((
+                        ino,
+                        index,
+                        Extent {
+                            physical,
+                            length: RunLength::ONE,
+                            flags: 0,
+                        },
+                    ))
+                }
+            };
         }
+        if let Some((run_ino, start, run)) = open {
+            btree::insert(
+                &mut self.store,
+                &mut extents,
+                extent::key(run_ino, start),
+                &run.encode(),
+            )?;
+        }
+        attached.push((tree_id::EXTENT, extents));
 
+        for (tree, to) in attached {
+            self.store.put_tree(tree, id, &to)?;
+        }
         subvolume::create(
             &mut self.store,
             &SubvolumeInfo {

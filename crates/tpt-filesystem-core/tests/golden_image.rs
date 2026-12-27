@@ -47,6 +47,8 @@ fn a_fixed_workload_writes_the_same_bytes() {
     vol.unlink(dir, "f5", 5).unwrap();
     vol.snapshot("s").unwrap();
     vol.commit().unwrap();
+    let report = vol.fsck().unwrap();
+    assert!(report.is_clean(), "{:?}", report.problems);
 
     let mut dev = vol.into_device();
     let mut bytes = vec![0; dev.size_bytes() as usize];
@@ -54,4 +56,6 @@ fn a_fixed_workload_writes_the_same_bytes() {
     assert_eq!(fnv1a(&bytes), EXPECTED_HASH);
 }
 
-const EXPECTED_HASH: u64 = 5_371_181_779_674_168_587;
+// Changed when snapshots began to checkpoint first and to store a copy's blocks as runs. The
+// format is the same; the copy is laid out differently, and it takes fewer blocks.
+const EXPECTED_HASH: u64 = 7_974_462_428_644_844_332;
