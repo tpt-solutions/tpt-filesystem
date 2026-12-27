@@ -6,8 +6,9 @@
 //! new nodes along the changed path and frees the old ones through the [`NodeStore`].
 //! The store defers reuse of freed nodes until commit.
 //!
-//! Deletion merges an underfull node with a sibling when the two fit in one node. It does
-//! not redistribute entries between siblings. Depth stays uniform and keys stay sorted.
+//! Deletion joins an underfull node with a sibling: the two become one node when they fit,
+//! and otherwise are split again so both are about half full. Joining rebalances across parent
+//! boundaries as well. Depth stays uniform and keys stay sorted.
 
 use alloc::vec::Vec;
 
@@ -573,10 +574,9 @@ fn delete_rec<S: NodeStore>(store: &mut S, tree: &Tree, ptr: u64, key: Key) -> R
     }
 }
 
-/// Merges child `idx` with an adjacent sibling when the child is at most half full and the
-/// two together fit in one node. Both are at the same level, so depth stays uniform. The
-/// merged node keeps the left entry's key, so the parent's keys stay valid. Nothing is
-/// written unless the merge happens.
+/// Merges child `idx` with an adjacent sibling when the child is at most half full. The two
+/// are joined by [`join_pair`], so they end as one node or as two about half full. Both are at
+/// the same level, so depth stays uniform. Nothing is written unless the child is underfull.
 fn merge_with_sibling<S: NodeStore>(
     store: &mut S,
     tree: &Tree,
@@ -586,8 +586,7 @@ fn merge_with_sibling<S: NodeStore>(
     if children.len() < 2 {
         return Ok(());
     }
-    let (child, _) = read_node(store, children[idx].1)?;
-    if node_len(&child) > store.block_size() / 2 {
+    if !is_underfull(store, children[idx].1)? {
         return Ok(());
     }
     let left = if idx + 1 < children.len() {
@@ -595,50 +594,147 @@ fn merge_with_sibling<S: NodeStore>(
     } else {
         idx - 1
     };
-    let (left_node, _) = read_node(store, children[left].1)?;
-    let (right_node, _) = read_node(store, children[left + 1].1)?;
-    let merged = match (left_node, right_node) {
+    let (key, ptr) = children[left];
+    let replacement = join_pair(store, tree, key, ptr, children[left + 1].1)?;
+    let len = replacement.len();
+    children.splice(left..=left + 1, replacement);
+    settle_seams(store, tree, children, left, left + len)
+}
+
+/// Rechecks the seams around entries `start..end` of `entries`, which were just replaced. A
+/// seam is the boundary between two adjacent entries. A seam with an underfull side is joined
+/// by [`join_pair`]. This reaches past the replaced entries, because a split can leave a new
+/// node that is underfull beside its neighbour outside the join.
+fn settle_seams<S: NodeStore>(
+    store: &mut S,
+    tree: &Tree,
+    entries: &mut Vec<(Key, u64)>,
+    start: usize,
+    end: usize,
+) -> Result<()> {
+    let mut seam = start.saturating_sub(1);
+    let mut end = end;
+    while seam < end && seam + 1 < entries.len() {
+        if is_underfull(store, entries[seam].1)? || is_underfull(store, entries[seam + 1].1)? {
+            let (key, left) = entries[seam];
+            let replacement = join_pair(store, tree, key, left, entries[seam + 1].1)?;
+            let len = replacement.len();
+            entries.splice(seam..=seam + 1, replacement);
+            end = end + len - 2;
+        }
+        seam += 1;
+    }
+    Ok(())
+}
+
+/// Whether a node is at most half full.
+fn is_underfull<S: NodeStore>(store: &mut S, ptr: u64) -> Result<bool> {
+    let (node, _) = read_node(store, ptr)?;
+    Ok(node_len(&node) <= store.block_size() / 2)
+}
+
+/// Joins two adjacent nodes at the same level, `left` (whose key in the parent is `left_key`)
+/// and `right`, and returns the parent entries that replace them.
+///
+/// The result is one node when the two fit in one block, and otherwise two nodes split at the
+/// byte midpoint, so both stay about half full or more. The entries returned start with
+/// `left_key`. The right node's key is its first entry's key.
+///
+/// Joining two internal nodes concatenates their children. The two children that now meet at
+/// the seam may each be underfull while their own parents were not, so they are joined in the
+/// same way, one level down. This is how a leaf that is underfull beside a leaf in another
+/// parent gets rebalanced.
+fn join_pair<S: NodeStore>(
+    store: &mut S,
+    tree: &Tree,
+    left_key: Key,
+    left: u64,
+    right: u64,
+) -> Result<Vec<(Key, u64)>> {
+    let block = store.block_size();
+    let (a, _) = read_node(store, left)?;
+    let (b, _) = read_node(store, right)?;
+    let right_key = first_key(&b)?;
+    let joined = match (a, b) {
         (Node::Leaf(mut a), Node::Leaf(b)) => {
             a.extend(b);
             Node::Leaf(a)
         }
         (Node::Internal(mut a), Node::Internal(b)) => {
+            if a.is_empty() || b.is_empty() {
+                return Err(Error::CorruptNode);
+            }
+            let seam = a.len() - 1;
             a.extend(b);
+            let (seam_key, seam_left) = a[seam];
+            let seam_right = a[seam + 1].1;
+            if is_underfull(store, seam_left)? || is_underfull(store, seam_right)? {
+                let replacement = join_pair(store, tree, seam_key, seam_left, seam_right)?;
+                let len = replacement.len();
+                a.splice(seam..=seam + 1, replacement);
+                settle_seams(store, tree, &mut a, seam, seam + len)?;
+            }
             Node::Internal(a)
         }
         _ => return Err(Error::CorruptNode),
     };
-    if node_len(&merged) > store.block_size() {
-        return redistribute(store, tree, children, left, merged);
+
+    if node_len(&joined) <= block {
+        return Ok(alloc::vec![(left_key, write_node(store, tree, &joined)?)]);
     }
-    children[left].1 = write_node(store, tree, &merged)?;
-    children.remove(left + 1);
-    Ok(())
+    match split_to_fit(joined, block) {
+        Some((first, second)) => {
+            let second_key = first_key(&second)?;
+            Ok(alloc::vec![
+                (left_key, write_node(store, tree, &first)?),
+                (second_key, write_node(store, tree, &second)?),
+            ])
+        }
+        // Only leaves reach here: their entries have no children to rearrange, so the two
+        // original nodes are still valid and are kept as they are.
+        None => Ok(alloc::vec![(left_key, left), (right_key, right)]),
+    }
 }
 
-/// Rebalances two adjacent siblings that do not fit in one node: the entries of both are
-/// split again at the byte midpoint, so both nodes end up about half full or more. The left
-/// node keeps its key. The right node gets the key of its first entry. Nothing is written
-/// unless both new halves fit.
-fn redistribute<S: NodeStore>(
-    store: &mut S,
-    tree: &Tree,
-    parent: &mut [(Key, u64)],
-    left: usize,
-    merged: Node,
-) -> Result<()> {
-    let block = store.block_size();
-    let (a, b) = split_in_half(merged);
-    if node_len(&a) > block || node_len(&b) > block {
-        return Ok(());
+/// The key of a node's first entry.
+fn first_key(node: &Node) -> Result<Key> {
+    match node {
+        Node::Leaf(items) => items.first().map(|(k, _)| *k),
+        Node::Internal(entries) => entries.first().map(|(k, _)| *k),
     }
-    let right_key = match &b {
-        Node::Leaf(items) => items[0].0,
-        Node::Internal(entries) => entries[0].0,
-    };
-    parent[left].1 = write_node(store, tree, &a)?;
-    parent[left + 1] = (right_key, write_node(store, tree, &b)?);
-    Ok(())
+    .ok_or(Error::CorruptNode)
+}
+
+/// Splits a node that does not fit in one block into two nodes that both fit, choosing the
+/// split that leaves the larger half smallest. Returns `None` when no split of a leaf fits
+/// both halves in a block. Internal entries have a fixed size, so an internal node always
+/// splits.
+fn split_to_fit(node: Node, block: usize) -> Option<(Node, Node)> {
+    match node {
+        Node::Leaf(mut items) => {
+            let sizes: Vec<usize> = items
+                .iter()
+                .map(|(_, v)| LEAF_ENTRY_OVERHEAD + v.len())
+                .collect();
+            let total: usize = sizes.iter().sum();
+            let mut best: Option<(usize, usize)> = None;
+            let mut left = 0;
+            for at in 1..sizes.len() {
+                left += sizes[at - 1];
+                let larger = (HEADER + FOOTER + left).max(HEADER + FOOTER + total - left);
+                if best.is_none_or(|(worst, _)| larger < worst) {
+                    best = Some((larger, at));
+                }
+            }
+            let (larger, at) = best?;
+            if larger > block {
+                return None;
+            }
+            let right = items.split_off(at);
+            Some((Node::Leaf(items), Node::Leaf(right)))
+        }
+        Node::Internal(_) => Some(split_in_half(node)),
+    }
 }
 
 /// Splits the entries of a node into two non-empty halves of roughly equal bytes.
@@ -970,6 +1066,123 @@ mod tests {
                 assert_eq!(items, expect, "range at step {step}");
             }
         }
+    }
+
+    /// Counts pairs of leaves that are next to each other in key order, both at most half full,
+    /// and that would fit in one node together. Such a pair should have been merged or
+    /// redistributed. Leaves may be in different parents.
+    fn mergeable_underfull_pairs(store: &mut BlockStore<MemDevice>, tree: &Tree) -> usize {
+        fn walk(store: &mut BlockStore<MemDevice>, ptr: u64, leaves: &mut Vec<usize>) {
+            match read_node(store, ptr).unwrap().0 {
+                Node::Leaf(items) => leaves.push(
+                    HEADER
+                        + FOOTER
+                        + items
+                            .iter()
+                            .map(|(_, v)| LEAF_ENTRY_OVERHEAD + v.len())
+                            .sum::<usize>(),
+                ),
+                Node::Internal(children) => {
+                    for (_, child) in children {
+                        walk(store, child, leaves);
+                    }
+                }
+            }
+        }
+        let mut leaves = Vec::new();
+        if !tree.is_empty() {
+            walk(store, tree.root, &mut leaves);
+        }
+        let half = store.block_size() / 2;
+        let block = store.block_size();
+        leaves
+            .windows(2)
+            .filter(|w| {
+                let (a, b) = (w[0], w[1]);
+                a <= half && b <= half && a + b - (HEADER + FOOTER) <= block
+            })
+            .count()
+    }
+
+    #[test]
+    fn random_deletions_keep_the_tree_valid_and_its_contents() {
+        use alloc::collections::BTreeMap;
+        for seed in 1..=5u64 {
+            let mut store = new_store(512, 8 * 1024 * 1024);
+            let mut tree = Tree::empty(14);
+            let max = max_value_len(512);
+            let mut state: u64 = 0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0x1234_5678_9ABC);
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let mut model = BTreeMap::new();
+            for k in 0..600u64 {
+                let len = if next() % 3 == 0 {
+                    max
+                } else {
+                    1 + (next() % 16) as usize
+                };
+                let v = alloc::vec![k as u8; len];
+                insert(&mut store, &mut tree, Key::from(k), &v).unwrap();
+                model.insert(k, v);
+            }
+            for k in 0..600u64 {
+                if next() % 3 != 0 {
+                    assert!(delete(&mut store, &mut tree, Key::from(k)).unwrap());
+                    model.remove(&k);
+                }
+            }
+            check_invariants(&mut store, &tree).unwrap();
+            let items = range(&mut store, &tree, 0, Key::MAX).unwrap();
+            let expect: Vec<(Key, Vec<u8>)> = model
+                .iter()
+                .map(|(k, v)| (Key::from(*k), v.clone()))
+                .collect();
+            assert_eq!(items, expect, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn deletions_leave_no_mergeable_underfull_neighbours() {
+        // Mixed value sizes, then two keys in three deleted at random. Seed 17 leaves an
+        // underfull leaf beside a leaf in another parent that it could have been merged with
+        // (found by a sweep over seeds and delete ratios). Leaves in different parents must be
+        // rebalanced too, not only siblings under one parent.
+        let mut store = new_store(512, 8 * 1024 * 1024);
+        let mut tree = Tree::empty(13);
+        let max = max_value_len(512);
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15 ^ 17u64.wrapping_mul(0x1234_5678_9ABC);
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for k in 0..600u64 {
+            let len = if next() % 3 == 0 {
+                max
+            } else {
+                1 + (next() % 16) as usize
+            };
+            insert(
+                &mut store,
+                &mut tree,
+                Key::from(k),
+                &alloc::vec![k as u8; len],
+            )
+            .unwrap();
+        }
+        for k in 0..600u64 {
+            if next() % 3 != 0 {
+                delete(&mut store, &mut tree, Key::from(k)).unwrap();
+            }
+        }
+        let pairs = mergeable_underfull_pairs(&mut store, &tree);
+        assert_eq!(pairs, 0, "adjacent leaves that could have been merged");
+        check_invariants(&mut store, &tree).unwrap();
     }
 
     #[test]
