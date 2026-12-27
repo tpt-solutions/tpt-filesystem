@@ -28,6 +28,7 @@ use crate::extent::Extent;
 use crate::inode::{self, FileType, Inode, ROOT_INODE, S_IFDIR};
 use crate::quota;
 use crate::refcount;
+use crate::refined::PhysBlock;
 use crate::scrub::{self, ScrubReport};
 use crate::store::{BlockStore, tree_id};
 use crate::subvolume::{self, DEFAULT_ID};
@@ -523,7 +524,7 @@ fn check_extents<D: BlockDevice>(
                 inode: ino,
             });
         }
-        for block in extent.physical..extent.physical + extent.length {
+        for block in extent.blocks().map(PhysBlock::get) {
             *blocks_of.entry(ino).or_insert(0) += 1;
             if free.contains(block) {
                 report.problems.push(Problem::MappedButFree {
@@ -569,7 +570,7 @@ fn check_owner_quotas<D: BlockDevice>(
     let mut mapped: BTreeMap<u64, u64> = BTreeMap::new();
     let extents = store.get_tree(tree_id::EXTENT, subvol)?;
     for (key, value) in btree::range(store, &extents, 0, Key::MAX)? {
-        *mapped.entry((key >> 64) as u64).or_insert(0) += Extent::decode(&value)?.length;
+        *mapped.entry((key >> 64) as u64).or_insert(0) += Extent::decode(&value)?.length.get();
     }
 
     // Usage per owner, keyed by (kind, id) with kind 1 for users and 2 for groups.
@@ -625,7 +626,7 @@ fn check_quota<D: BlockDevice>(
     let tree = store.get_tree(tree_id::EXTENT, subvol)?;
     let mut blocks = 0u64;
     for (_, value) in btree::range(store, &tree, 0, Key::MAX)? {
-        blocks += Extent::decode(&value)?.length;
+        blocks += Extent::decode(&value)?.length.get();
     }
     let inodes = quota::count_inodes(store, subvol)?;
     if quota.used_blocks != blocks {

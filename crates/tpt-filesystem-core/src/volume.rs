@@ -20,6 +20,7 @@ use crate::inode::{
 };
 use crate::permissions::{self, Credentials};
 use crate::quota::{self, Owner, Quota};
+use crate::refined::{FileBlock, PhysBlock};
 use crate::store::{BlockStore, tree_id};
 use crate::subvolume::{self, SubvolumeInfo};
 use crate::xattr;
@@ -455,8 +456,10 @@ impl<D: BlockDevice> Volume<D> {
         // writes stays one extent. Within this call, each block's placement is the next hint.
         let first = offset / bs as u64;
         let mut hint = match first.checked_sub(1) {
-            Some(prev) => extent::lookup(&mut self.store, self.subvolume, ino, prev)?
-                .map(|mapped| mapped.physical + 1),
+            Some(prev) => {
+                extent::lookup(&mut self.store, self.subvolume, ino, FileBlock::new(prev))?
+                    .map(|mapped| PhysBlock::from_raw(mapped.physical.get() + 1))
+            }
             None => None,
         };
 
@@ -503,7 +506,7 @@ impl<D: BlockDevice> Volume<D> {
             ) {
                 Ok((new_blocks, physical)) => {
                     node.blocks += new_blocks;
-                    hint = Some(physical + 1);
+                    hint = Some(PhysBlock::from_raw(physical + 1));
                 }
                 Err(_) if written > 0 => break,
                 Err(error) => return Err(error),
@@ -532,12 +535,12 @@ impl<D: BlockDevice> Volume<D> {
         index: u64,
         in_block: usize,
         bytes: &[u8],
-        hint: Option<u64>,
+        hint: Option<PhysBlock>,
         owner: Option<(u32, u32)>,
     ) -> Result<(u64, u64)> {
         let bs = self.block_size();
         let n = bytes.len();
-        let current = extent::lookup(&mut self.store, self.subvolume, ino, index)?;
+        let current = extent::lookup(&mut self.store, self.subvolume, ino, FileBlock::new(index))?;
         let mut block = match current {
             Some(mapped) if n < bs => self.store.read_data_block(mapped.physical)?,
             _ => alloc::vec![0u8; bs],
@@ -565,7 +568,7 @@ impl<D: BlockDevice> Volume<D> {
                 &mut vol.store,
                 vol.subvolume,
                 ino,
-                index,
+                FileBlock::new(index),
                 Extent::single(physical),
             )?;
             Ok((previous, physical))
@@ -573,7 +576,7 @@ impl<D: BlockDevice> Volume<D> {
         match previous {
             Some(previous) => {
                 self.retry_on_full(|vol| vol.store.free_data_block(previous.physical))?;
-                Ok((0, physical))
+                Ok((0, physical.get()))
             }
             None => {
                 if owner.is_some() {
@@ -582,7 +585,7 @@ impl<D: BlockDevice> Volume<D> {
                 if let Some((uid, gid)) = charged {
                     self.owner_adjust(&Self::owners_of(uid, gid), 1, 0)?;
                 }
-                Ok((1, physical))
+                Ok((1, physical.get()))
             }
         }
     }
@@ -631,7 +634,7 @@ impl<D: BlockDevice> Volume<D> {
                 continue;
             }
 
-            let total: u64 = runs.iter().map(|(_, run)| run.length).sum();
+            let total: u64 = runs.iter().map(|(_, run)| run.length.get()).sum();
             let placed = self.retry_on_full(|vol| vol.store.alloc_data_run(total));
             let mut to = match placed {
                 Ok(start) => start,
@@ -643,20 +646,21 @@ impl<D: BlockDevice> Volume<D> {
             };
 
             for (index, run) in runs {
-                for offset in 0..run.length {
-                    let bytes = self.store.read_data_block(run.physical + offset)?;
+                for offset in 0..run.length.get() {
+                    let source = PhysBlock::from_raw(run.physical.get() + offset);
+                    let bytes = self.store.read_data_block(source)?;
                     self.store.write_data_block(to, &bytes)?;
                     let previous = extent::set(
                         &mut self.store,
                         self.subvolume,
                         ino,
-                        index + offset,
+                        FileBlock::new(index + offset),
                         Extent::single(to),
                     )?;
                     if let Some(previous) = previous {
                         self.store.free_data_block(previous.physical)?;
                     }
-                    to += 1;
+                    to = PhysBlock::from_raw(to.get() + 1);
                 }
             }
             report.moved += 1;
@@ -702,8 +706,12 @@ impl<D: BlockDevice> Volume<D> {
             let ino = (key >> 64) as u64;
             let start = key as u64;
             let run = Extent::decode(&value)?;
-            for offset in 0..run.length {
-                blocks.push((ino, start + offset, run.physical + offset));
+            for offset in 0..run.length.get() {
+                blocks.push((
+                    ino,
+                    start + offset,
+                    PhysBlock::from_raw(run.physical.get() + offset),
+                ));
             }
         }
         for (ino, index, damaged) in blocks {
@@ -730,7 +738,8 @@ impl<D: BlockDevice> Volume<D> {
             .map(|s| s.id)
             .collect();
         for snap in snapshots {
-            let Some(copy) = extent::lookup(&mut self.store, snap, ino, index)? else {
+            let Some(copy) = extent::lookup(&mut self.store, snap, ino, FileBlock::new(index))?
+            else {
                 continue;
             };
             if let Ok(bytes) = self.store.read_data_block(copy.physical) {
@@ -742,14 +751,20 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Moves file block `index` of `ino` off its damaged physical block `damaged`, onto a new
     /// block that holds `bytes`. The change is committed with the next sync.
-    fn replace_block(&mut self, ino: u64, index: u64, damaged: u64, bytes: &[u8]) -> Result<()> {
+    fn replace_block(
+        &mut self,
+        ino: u64,
+        index: u64,
+        damaged: PhysBlock,
+        bytes: &[u8],
+    ) -> Result<()> {
         let physical = self.store.alloc_data_block()?;
         self.store.write_data_block(physical, bytes)?;
         extent::set(
             &mut self.store,
             self.subvolume,
             ino,
-            index,
+            FileBlock::new(index),
             Extent::single(physical),
         )?;
         self.store.free_data_block(damaged)
@@ -769,7 +784,7 @@ impl<D: BlockDevice> Volume<D> {
         let bs = self.block_size() as u64;
         let index = offset / bs;
         for (start, run) in extent::runs(&mut self.store, self.subvolume, ino)? {
-            let end = start + run.length;
+            let end = start + run.length.get();
             if end <= index {
                 continue;
             }
@@ -793,7 +808,7 @@ impl<D: BlockDevice> Volume<D> {
         let bs = self.block_size() as u64;
         let mut block = offset / bs;
         for (start, run) in extent::runs(&mut self.store, self.subvolume, ino)? {
-            let end = start + run.length;
+            let end = start + run.length.get();
             if end <= block {
                 continue;
             }
@@ -850,7 +865,8 @@ impl<D: BlockDevice> Volume<D> {
             let in_block = (size % bs) as usize;
             if in_block != 0 {
                 let index = size / bs;
-                if let Some(current) = extent::lookup(&mut self.store, self.subvolume, ino, index)?
+                if let Some(current) =
+                    extent::lookup(&mut self.store, self.subvolume, ino, FileBlock::new(index))?
                 {
                     let mut block = self.store.read_data_block(current.physical)?;
                     block[in_block..].fill(0);
@@ -860,7 +876,7 @@ impl<D: BlockDevice> Volume<D> {
                         &mut self.store,
                         self.subvolume,
                         ino,
-                        index,
+                        FileBlock::new(index),
                         Extent::single(physical),
                     )?;
                     self.store.free_data_block(current.physical)?;
@@ -896,7 +912,7 @@ impl<D: BlockDevice> Volume<D> {
             let index = pos / bs as u64;
             let in_block = (pos % bs as u64) as usize;
             let n = (bs - in_block).min(want - out.len());
-            match extent::lookup(&mut self.store, self.subvolume, ino, index)? {
+            match extent::lookup(&mut self.store, self.subvolume, ino, FileBlock::new(index))? {
                 Some(current) => {
                     let block = match self.store.read_data_block(current.physical) {
                         Ok(block) => block,
@@ -1497,11 +1513,11 @@ impl<D: BlockDevice> Volume<D> {
         let mut blocks = Vec::new();
         for (key, value) in btree::range(&mut self.store, &from, 0, Key::MAX)? {
             let run = Extent::decode(&value)?;
-            for offset in 0..run.length {
+            for offset in 0..run.length.get() {
                 blocks.push((
                     (key >> 64) as u64,
                     key as u64 + offset,
-                    run.physical + offset,
+                    PhysBlock::from_raw(run.physical.get() + offset),
                 ));
             }
         }
@@ -1510,8 +1526,14 @@ impl<D: BlockDevice> Volume<D> {
             let block = self.store.read_data_block(source_block)?;
             let physical = self.store.alloc_data_block_near(hint)?;
             self.store.write_data_block(physical, &block)?;
-            extent::set(&mut self.store, id, ino, index, Extent::single(physical))?;
-            hint = Some(physical + 1);
+            extent::set(
+                &mut self.store,
+                id,
+                ino,
+                FileBlock::new(index),
+                Extent::single(physical),
+            )?;
+            hint = Some(PhysBlock::from_raw(physical.get() + 1));
         }
 
         subvolume::create(
@@ -1592,7 +1614,7 @@ impl<D: BlockDevice> Volume<D> {
         let extents = self.store.get_tree(tree_id::EXTENT, id)?;
         for (_, value) in btree::range(&mut self.store, &extents, 0, Key::MAX)? {
             let extent = Extent::decode(&value)?;
-            for block in extent.physical..extent.physical + extent.length {
+            for block in extent.blocks() {
                 self.store.free_data_block(block)?;
             }
         }
@@ -1725,7 +1747,7 @@ impl<D: BlockDevice> Volume<D> {
             usage.metadata_blocks += nodes.len() as u64;
             if tree == tree_id::EXTENT {
                 for (_, value) in btree::range(&mut self.store, &handle, 0, Key::MAX)? {
-                    usage.data_blocks += Extent::decode(&value)?.length;
+                    usage.data_blocks += Extent::decode(&value)?.length.get();
                 }
             }
         }

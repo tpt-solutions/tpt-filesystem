@@ -26,6 +26,7 @@ use crate::extent::{self, Extent};
 use crate::intent_log::{self, IntentLog, LoggedTxn};
 use crate::layout::SUPERBLOCK_SIZE;
 use crate::refcount;
+use crate::refined::PhysBlock;
 use crate::superblock::{SUPERBLOCK_COPIES, Superblock, read_newest, write_superblock};
 
 /// Tree identifiers used as the first field of root-tree keys (SPEC.md section 4).
@@ -203,12 +204,13 @@ impl<D: BlockDevice> BlockStore<D> {
             let extent = Extent::decode(&item)?;
             let end = extent
                 .physical
-                .checked_add(extent.length)
+                .get()
+                .checked_add(extent.length.get())
                 .ok_or(Error::CorruptNode)?;
-            if extent.physical < self.data_start || end > self.sb.total_blocks {
+            if extent.physical.get() < self.data_start || end > self.sb.total_blocks {
                 return Err(Error::CorruptNode);
             }
-            used.extend(extent.physical..end);
+            used.extend(extent.physical.get()..end);
         }
         Ok(())
     }
@@ -406,55 +408,63 @@ impl<D: BlockDevice> BlockStore<D> {
     ///
     /// Data blocks are not logged. Call [`BlockStore::flush_device`] before
     /// [`BlockStore::sync`] so the data is durable when the mapping that points at it is.
-    pub fn alloc_data_block(&mut self) -> Result<u64> {
+    pub fn alloc_data_block(&mut self) -> Result<PhysBlock> {
         self.alloc_data_block_near(None)
     }
 
     /// Allocates one block for file data, preferring block `hint` so that a run of file blocks
     /// stays consecutive. Falls back to first fit when `hint` is absent or in use.
-    pub fn alloc_data_block_near(&mut self, hint: Option<u64>) -> Result<u64> {
-        let ptr = match hint.filter(|&block| self.allocator.take(block)) {
-            Some(block) => block,
+    pub fn alloc_data_block_near(&mut self, hint: Option<PhysBlock>) -> Result<PhysBlock> {
+        let ptr = match hint.filter(|block| self.allocator.take(block.get())) {
+            Some(block) => block.get(),
             None => self.allocator.alloc(1)?,
         };
         self.allocated.push(ptr);
-        Ok(ptr)
+        Ok(PhysBlock::from_raw(ptr))
     }
 
     /// Allocates `count` consecutive blocks for file data and returns the first. Returns
     /// [`Error::NoSpace`] if no free run is that long. Defragmentation uses this to place a
     /// whole file in one run. Blocks in the run are released like any other allocation if the
     /// caller never maps them.
-    pub fn alloc_data_run(&mut self, count: u64) -> Result<u64> {
+    pub fn alloc_data_run(&mut self, count: u64) -> Result<PhysBlock> {
         let start = self.allocator.alloc(count)?;
         self.allocated.extend(start..start + count);
-        Ok(start)
+        Ok(PhysBlock::from_raw(start))
+    }
+
+    /// Checks that `raw` is a data block and returns it as a [`PhysBlock`]. Returns
+    /// [`Error::InvalidPointer`] for a block in the metadata area or past the device.
+    pub fn phys(&self, raw: u64) -> Result<PhysBlock> {
+        self.check_node_ptr(raw)?;
+        Ok(PhysBlock::from_raw(raw))
     }
 
     /// Writes one block of file data at `ptr`, which must come from
     /// [`BlockStore::alloc_data_block`], and records its checksum in the checksum tree.
-    pub fn write_data_block(&mut self, ptr: u64, bytes: &[u8]) -> Result<()> {
+    pub fn write_data_block(&mut self, ptr: PhysBlock, bytes: &[u8]) -> Result<()> {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
-        self.check_node_ptr(ptr)?;
+        let raw = ptr.get();
+        self.check_node_ptr(raw)?;
         if bytes.len() != self.block_size() {
             return Err(Error::CorruptNode);
         }
-        self.cache.remove(ptr);
-        self.dev.write_at(ptr * bytes.len() as u64, bytes)?;
+        self.cache.remove(raw);
+        self.dev.write_at(raw * bytes.len() as u64, bytes)?;
         let checksum = self.data_checksum(bytes)?;
-        self.put_data_checksum(ptr, &checksum)
+        self.put_data_checksum(raw, &checksum)
     }
 
     /// Reads one block of file data at `ptr` and verifies it against its checksum.
     ///
     /// A block with no recorded checksum counts as corrupt, because every mapped data
     /// block is written through [`BlockStore::write_data_block`].
-    pub fn read_data_block(&mut self, ptr: u64) -> Result<Vec<u8>> {
-        let bytes = NodeStore::read_block(self, ptr)?;
+    pub fn read_data_block(&mut self, ptr: PhysBlock) -> Result<Vec<u8>> {
+        let bytes = NodeStore::read_block(self, ptr.get())?;
         let expected = self
-            .get_data_checksum(ptr)?
+            .get_data_checksum(ptr.get())?
             .ok_or(Error::ChecksumMismatch)?;
         if expected == self.data_checksum(&bytes)? {
             Ok(bytes)
@@ -469,8 +479,8 @@ impl<D: BlockDevice> BlockStore<D> {
     /// The block itself returns to the free pool at the next checkpoint, once no reachable
     /// tree refers to it. Call this after the extent that mapped the block has been replaced
     /// or removed.
-    pub fn free_data_block(&mut self, ptr: u64) -> Result<()> {
-        self.pending_checksums.insert(ptr, None);
+    pub fn free_data_block(&mut self, ptr: PhysBlock) -> Result<()> {
+        self.pending_checksums.insert(ptr.get(), None);
         Ok(())
     }
 
@@ -852,12 +862,12 @@ mod tests {
 
         // Damage the block behind the store's back, then remount.
         let mut dev = store.into_device();
-        dev.write_at(ptr * 512 + 5, &[0xEE]).unwrap();
+        dev.write_at(ptr.get() * 512 + 5, &[0xEE]).unwrap();
         let mut store = BlockStore::open(dev).unwrap();
         assert_eq!(store.read_data_block(ptr), Err(Error::ChecksumMismatch));
 
         // Freeing the block removes its checksum entry.
         store.free_data_block(ptr).unwrap();
-        assert_eq!(store.get_data_checksum(ptr).unwrap(), None);
+        assert_eq!(store.get_data_checksum(ptr.get()).unwrap(), None);
     }
 }

@@ -8,6 +8,7 @@ use tpt_filesystem_core::block::{BlockDevice, FileDevice};
 use tpt_filesystem_core::extent;
 use tpt_filesystem_core::inode::{FileType, ROOT_INODE};
 use tpt_filesystem_core::mkfs::{FormatOptions, format};
+use tpt_filesystem_core::refined::FileBlock;
 use tpt_filesystem_core::store::BlockStore;
 use tpt_filesystem_core::volume::Volume;
 
@@ -61,10 +62,11 @@ fn make_image_with(path: &Path, snapshot: bool) -> u64 {
     }
     vol.commit().unwrap();
     let mut store = BlockStore::open(vol.into_device()).unwrap();
-    extent::lookup(&mut store, 1, file, 0)
+    extent::lookup(&mut store, 1, file, FileBlock::new(0))
         .unwrap()
         .unwrap()
         .physical
+        .get()
 }
 
 fn scrub(path: &Path) -> Output {

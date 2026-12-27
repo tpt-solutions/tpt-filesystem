@@ -6,6 +6,7 @@ use tpt_filesystem_core::error::Error;
 use tpt_filesystem_core::extent;
 use tpt_filesystem_core::inode::{FileType, ROOT_INODE};
 use tpt_filesystem_core::mkfs::{FormatOptions, format};
+use tpt_filesystem_core::refined::FileBlock;
 use tpt_filesystem_core::store::BlockStore;
 use tpt_filesystem_core::superblock::{SUPERBLOCK_COPIES, read_newest};
 use tpt_filesystem_core::volume::Volume;
@@ -102,10 +103,11 @@ fn file_data_corruption_is_detected_on_read() {
     let mut vol = Volume::open(populated_image()).unwrap();
     let file_ino = vol.lookup(ROOT_INODE, "file").unwrap().unwrap().inode;
     let mut store = BlockStore::open(vol.into_device()).unwrap();
-    let physical = extent::lookup(&mut store, 1, file_ino, 0)
+    let physical = extent::lookup(&mut store, 1, file_ino, FileBlock::new(0))
         .unwrap()
         .expect("file has data")
-        .physical;
+        .physical
+        .get();
     let mut dev = store.into_device();
     flip_byte(&mut dev, physical * u64::from(BLOCK_SIZE) + 10);
 

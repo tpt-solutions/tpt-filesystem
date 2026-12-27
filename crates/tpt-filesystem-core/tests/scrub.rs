@@ -6,6 +6,7 @@ use tpt_filesystem_core::error::Error;
 use tpt_filesystem_core::extent;
 use tpt_filesystem_core::inode::{FileType, ROOT_INODE};
 use tpt_filesystem_core::mkfs::{FormatOptions, format};
+use tpt_filesystem_core::refined::FileBlock;
 use tpt_filesystem_core::store::BlockStore;
 use tpt_filesystem_core::volume::Volume;
 
@@ -40,10 +41,11 @@ fn physical_block(dev: MemDevice, name: &str, index: u64) -> u64 {
     let mut vol = Volume::open(dev).unwrap();
     let ino = vol.lookup(ROOT_INODE, name).unwrap().unwrap().inode;
     let mut store = BlockStore::open(vol.into_device()).unwrap();
-    extent::lookup(&mut store, 1, ino, index)
+    extent::lookup(&mut store, 1, ino, FileBlock::new(index))
         .unwrap()
         .expect("block is mapped")
         .physical
+        .get()
 }
 
 fn flip_byte(dev: &mut MemDevice, offset: u64) {

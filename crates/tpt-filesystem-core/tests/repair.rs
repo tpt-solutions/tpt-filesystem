@@ -6,6 +6,7 @@ use tpt_filesystem_core::error::Error;
 use tpt_filesystem_core::extent;
 use tpt_filesystem_core::inode::{FileType, ROOT_INODE};
 use tpt_filesystem_core::mkfs::{FormatOptions, format};
+use tpt_filesystem_core::refined::FileBlock;
 use tpt_filesystem_core::store::BlockStore;
 use tpt_filesystem_core::volume::Volume;
 
@@ -48,10 +49,11 @@ fn physical_of(dev: MemDevice, index: u64) -> (MemDevice, u64, u64) {
     let mut vol = Volume::open(dev).unwrap();
     let ino = vol.lookup(ROOT_INODE, "f").unwrap().unwrap().inode;
     let mut store = BlockStore::open(vol.into_device()).unwrap();
-    let physical = extent::lookup(&mut store, 1, ino, index)
+    let physical = extent::lookup(&mut store, 1, ino, FileBlock::new(index))
         .unwrap()
         .expect("mapped")
-        .physical;
+        .physical
+        .get();
     (store.into_device(), ino, physical)
 }
 
@@ -138,10 +140,11 @@ fn a_read_of_a_read_only_snapshot_does_not_repair() {
 
     // Damage the snapshot's copy of block 1. The live copy stays intact.
     let mut store = BlockStore::open(vol.into_device()).unwrap();
-    let copy = extent::lookup(&mut store, snapshot, ino, 1)
+    let copy = extent::lookup(&mut store, snapshot, ino, FileBlock::new(1))
         .unwrap()
         .expect("the snapshot maps the block")
-        .physical;
+        .physical
+        .get();
     let mut dev = store.into_device();
     let mut byte = [0u8; 1];
     dev.read_at(copy * BLOCK + 5, &mut byte).unwrap();
@@ -180,10 +183,11 @@ fn a_block_damaged_in_both_copies_is_unrepairable() {
         .find(|s| s.read_only)
         .expect("a snapshot exists")
         .id;
-    let copy = extent::lookup(&mut store, snapshot, ino, 2)
+    let copy = extent::lookup(&mut store, snapshot, ino, FileBlock::new(2))
         .unwrap()
         .expect("the snapshot maps the block")
-        .physical;
+        .physical
+        .get();
     let mut dev = store.into_device();
     let mut byte = [0u8; 1];
     dev.read_at(copy * BLOCK + 5, &mut byte).unwrap();

@@ -8,6 +8,7 @@ use tpt_filesystem_core::block::{BlockDevice, FileDevice};
 use tpt_filesystem_core::extent;
 use tpt_filesystem_core::inode::{FileType, ROOT_INODE};
 use tpt_filesystem_core::mkfs::{FormatOptions, format};
+use tpt_filesystem_core::refined::FileBlock;
 use tpt_filesystem_core::store::BlockStore;
 use tpt_filesystem_core::volume::Volume;
 
@@ -196,9 +197,12 @@ fn repair_data_passes_a_healthy_image_and_reports_damage_without_a_copy() {
     // Damage the file's block behind the volume's back. There is no snapshot to repair from.
     {
         let mut store = BlockStore::open(FileDevice::open(image.path()).unwrap()).unwrap();
-        let block = extent::lookup(&mut store, 1, file, 0).unwrap().unwrap();
+        let block = extent::lookup(&mut store, 1, file, FileBlock::new(0))
+            .unwrap()
+            .unwrap();
         let mut dev = store.into_device();
-        dev.write_at(block.physical * 1024 + 5, &[0xEE]).unwrap();
+        dev.write_at(block.physical.get() * 1024 + 5, &[0xEE])
+            .unwrap();
     }
 
     let damaged = tpt_fs(&[path_arg(image.path()), "repair-data"]);
@@ -421,9 +425,12 @@ fn fsck_and_scrub_report_a_clean_image_and_exit_two_on_damage() {
 
     {
         let mut store = BlockStore::open(FileDevice::open(image.path()).unwrap()).unwrap();
-        let block = extent::lookup(&mut store, 1, file, 0).unwrap().unwrap();
+        let block = extent::lookup(&mut store, 1, file, FileBlock::new(0))
+            .unwrap()
+            .unwrap();
         let mut dev = store.into_device();
-        dev.write_at(block.physical * 1024 + 5, &[0xEE]).unwrap();
+        dev.write_at(block.physical.get() * 1024 + 5, &[0xEE])
+            .unwrap();
     }
     let damaged = tpt_fs(&[img, "scrub"]);
     assert_eq!(damaged.status.code(), Some(2), "{}", stdout(&damaged));

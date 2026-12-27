@@ -89,8 +89,8 @@ fn walk<D: BlockDevice>(
                 // Values are extents: each covers blocks that are data, not nodes.
                 for (_, value) in items {
                     let extent = Extent::decode(&value)?;
-                    for block in extent.physical..extent.physical + extent.length {
-                        *counts.entry(block).or_insert(0) += 1;
+                    for block in extent.blocks() {
+                        *counts.entry(block.get()).or_insert(0) += 1;
                     }
                 }
             }

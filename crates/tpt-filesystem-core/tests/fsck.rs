@@ -9,6 +9,7 @@ use tpt_filesystem_core::extent;
 use tpt_filesystem_core::fsck::Problem;
 use tpt_filesystem_core::inode::{self, FileType, ROOT_INODE};
 use tpt_filesystem_core::mkfs::{FormatOptions, format};
+use tpt_filesystem_core::refined::FileBlock;
 use tpt_filesystem_core::store::{BlockStore, tree_id};
 use tpt_filesystem_core::volume::Volume;
 
@@ -146,10 +147,11 @@ fn an_entry_naming_a_missing_inode_is_dangling() {
 fn a_mapped_block_without_a_checksum_is_reported() {
     let mut store = BlockStore::open(populated()).unwrap();
     let a = file_a(&mut store);
-    let block = extent::lookup(&mut store, 1, a, 0)
+    let block = extent::lookup(&mut store, 1, a, FileBlock::new(0))
         .unwrap()
         .unwrap()
-        .physical;
+        .physical
+        .get();
     let mut tree = store.get_tree(tree_id::CHECKSUM, 0).unwrap();
     assert!(btree::delete(&mut store, &mut tree, Key::from(block)).unwrap());
     store.put_tree(tree_id::CHECKSUM, 0, &tree).unwrap();

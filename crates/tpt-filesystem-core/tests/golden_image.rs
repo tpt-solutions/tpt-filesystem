@@ -38,9 +38,7 @@ fn a_fixed_workload_writes_the_same_bytes() {
         .unwrap();
     for i in 0..40u64 {
         let name = format!("f{i}");
-        let file = vol
-            .create(dir, &name, FileType::Regular, 0o644, 2)
-            .unwrap();
+        let file = vol.create(dir, &name, FileType::Regular, 0o644, 2).unwrap();
         let data: Vec<u8> = (0..(i * 997 % 9000)).map(|b| (b * 7 + i) as u8).collect();
         vol.write(file, 0, &data, 3).unwrap();
     }

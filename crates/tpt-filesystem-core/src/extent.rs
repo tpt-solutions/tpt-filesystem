@@ -16,6 +16,7 @@ use crate::block::BlockDevice;
 use crate::btree::{self, Key, Tree};
 use crate::error::{Error, Result};
 use crate::layout::{get_u32, get_u64, put_u32, put_u64};
+use crate::refined::{FileBlock, PhysBlock, RunLength};
 use crate::store::{BlockStore, tree_id};
 
 const ITEM_LEN: usize = 24;
@@ -24,28 +25,34 @@ const ITEM_LEN: usize = 24;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Extent {
     /// First physical block.
-    pub physical: u64,
+    pub physical: PhysBlock,
     /// Number of blocks. Never zero in a stored item.
-    pub length: u64,
+    pub length: RunLength,
     /// Flags (compressed, unwritten, shared, and so on). Zero for now.
     pub flags: u32,
 }
 
 impl Extent {
     /// Returns an extent covering one physical block.
-    pub fn single(physical: u64) -> Self {
+    pub fn single(physical: PhysBlock) -> Self {
         Self {
             physical,
-            length: 1,
+            length: RunLength::ONE,
             flags: 0,
         }
+    }
+
+    /// The physical blocks this extent covers, in order.
+    pub fn blocks(&self) -> impl Iterator<Item = PhysBlock> {
+        let start = self.physical.get();
+        (start..start.saturating_add(self.length.get())).map(PhysBlock::from_raw)
     }
 
     /// Serializes the extent item value (24 bytes).
     pub fn encode(&self) -> [u8; ITEM_LEN] {
         let mut b = [0u8; ITEM_LEN];
-        put_u64(&mut b, 0, self.physical);
-        put_u64(&mut b, 8, self.length);
+        put_u64(&mut b, 0, self.physical.get());
+        put_u64(&mut b, 8, self.length.get());
         put_u32(&mut b, 16, self.flags);
         b
     }
@@ -55,12 +62,9 @@ impl Extent {
         if bytes.len() != ITEM_LEN {
             return Err(Error::CorruptNode);
         }
-        let length = get_u64(bytes, 8);
-        if length == 0 {
-            return Err(Error::CorruptNode);
-        }
+        let length = RunLength::new(get_u64(bytes, 8)).ok_or(Error::CorruptNode)?;
         Ok(Self {
-            physical: get_u64(bytes, 0),
+            physical: PhysBlock::from_raw(get_u64(bytes, 0)),
             length,
             flags: get_u32(bytes, 16),
         })
@@ -87,7 +91,9 @@ fn run_at<D: BlockDevice>(
     }
     let start = item_key as u64;
     let run = Extent::decode(&bytes)?;
-    let end = start.checked_add(run.length).ok_or(Error::CorruptNode)?;
+    let end = start
+        .checked_add(run.length.get())
+        .ok_or(Error::CorruptNode)?;
     Ok((index < end).then_some((start, run)))
 }
 
@@ -104,19 +110,25 @@ fn put_run<D: BlockDevice>(
     if start > 0
         && let Some((prev_start, prev)) = run_at(store, tree, ino, start - 1)?
         && prev.flags == run.flags
-        && prev.physical + prev.length == run.physical
+        && prev.physical.get() + prev.length.get() == run.physical.get()
     {
         btree::delete(store, tree, key(ino, prev_start))?;
         first = prev_start;
         run.physical = prev.physical;
-        run.length += prev.length;
+        run.length = run
+            .length
+            .checked_add(prev.length.get())
+            .ok_or(Error::CorruptNode)?;
     }
-    let next_index = first + run.length;
+    let next_index = first + run.length.get();
     if let Some(bytes) = btree::get(store, tree, key(ino, next_index))? {
         let next = Extent::decode(&bytes)?;
-        if next.flags == run.flags && run.physical + run.length == next.physical {
+        if next.flags == run.flags && run.physical.get() + run.length.get() == next.physical.get() {
             btree::delete(store, tree, key(ino, next_index))?;
-            run.length += next.length;
+            run.length = run
+                .length
+                .checked_add(next.length.get())
+                .ok_or(Error::CorruptNode)?;
         }
     }
     btree::insert(store, tree, key(ino, first), &run.encode())
@@ -128,15 +140,16 @@ pub fn lookup<D: BlockDevice>(
     store: &mut BlockStore<D>,
     subvol: u64,
     ino: u64,
-    index: u64,
+    file_block: FileBlock,
 ) -> Result<Option<Extent>> {
+    let index = file_block.get();
     if let Some(found) = store.extent_cache().get(subvol, ino, index) {
         return Ok(found);
     }
     let tree = store.get_tree(tree_id::EXTENT, subvol)?;
     let found = run_at(store, &tree, ino, index)?.map(|(start, run)| Extent {
-        physical: run.physical + (index - start),
-        length: 1,
+        physical: PhysBlock::from_raw(run.physical.get() + (index - start)),
+        length: RunLength::ONE,
         flags: run.flags,
     });
     store.extent_cache().put((subvol, ino, index), found);
@@ -238,10 +251,11 @@ pub fn set<D: BlockDevice>(
     store: &mut BlockStore<D>,
     subvol: u64,
     ino: u64,
-    index: u64,
+    file_block: FileBlock,
     extent: Extent,
 ) -> Result<Option<Extent>> {
-    if extent.length != 1 {
+    let index = file_block.get();
+    if extent.length.get() != 1 {
         return Err(Error::InvalidArgument);
     }
     let mut tree = store.get_tree(tree_id::EXTENT, subvol)?;
@@ -253,23 +267,23 @@ pub fn set<D: BlockDevice>(
             if offset > 0 {
                 let head = Extent {
                     physical: run.physical,
-                    length: offset,
+                    length: RunLength::new(offset).ok_or(Error::CorruptNode)?,
                     flags: run.flags,
                 };
                 btree::insert(store, &mut tree, key(ino, start), &head.encode())?;
             }
             let after = offset + 1;
-            if after < run.length {
+            if after < run.length.get() {
                 let tail = Extent {
-                    physical: run.physical + after,
-                    length: run.length - after,
+                    physical: PhysBlock::from_raw(run.physical.get() + after),
+                    length: RunLength::new(run.length.get() - after).ok_or(Error::CorruptNode)?,
                     flags: run.flags,
                 };
                 btree::insert(store, &mut tree, key(ino, index + 1), &tail.encode())?;
             }
             Some(Extent {
-                physical: run.physical + offset,
-                length: 1,
+                physical: PhysBlock::from_raw(run.physical.get() + offset),
+                length: RunLength::ONE,
                 flags: run.flags,
             })
         }
@@ -287,7 +301,7 @@ pub fn truncate_from<D: BlockDevice>(
     subvol: u64,
     ino: u64,
     first: u64,
-) -> Result<Vec<u64>> {
+) -> Result<Vec<PhysBlock>> {
     let mut tree = store.get_tree(tree_id::EXTENT, subvol)?;
     let mut freed = Vec::new();
     if let Some((start, run)) = run_at(store, &tree, ino, first)?
@@ -296,16 +310,19 @@ pub fn truncate_from<D: BlockDevice>(
         let keep = first - start;
         let head = Extent {
             physical: run.physical,
-            length: keep,
+            length: RunLength::new(keep).ok_or(Error::CorruptNode)?,
             flags: run.flags,
         };
         btree::insert(store, &mut tree, key(ino, start), &head.encode())?;
-        freed.extend(run.physical + keep..run.physical + run.length);
+        let first_freed = run.physical.get() + keep;
+        freed.extend((first_freed..run.physical.get() + run.length.get()).map(PhysBlock::from_raw));
     }
     let items = btree::range(store, &tree, key(ino, first), key(ino, u64::MAX))?;
     for (item_key, bytes) in items {
         let run = Extent::decode(&bytes)?;
-        freed.extend(run.physical..run.physical + run.length);
+        freed.extend(
+            (run.physical.get()..run.physical.get() + run.length.get()).map(PhysBlock::from_raw),
+        );
         btree::delete(store, &mut tree, item_key)?;
     }
     store.put_tree(tree_id::EXTENT, subvol, &tree)?;
@@ -342,8 +359,8 @@ mod tests {
     #[test]
     fn item_fields_sit_at_their_on_disk_offsets() {
         let extent = Extent {
-            physical: 0x0102_0304_0506_0708,
-            length: 0x1112_1314_1516_1718,
+            physical: PhysBlock::from_raw(0x0102_0304_0506_0708),
+            length: RunLength::new(0x1112_1314_1516_1718).unwrap(),
             flags: 0x2122_2324,
         };
         let b = extent.encode();
@@ -388,8 +405,8 @@ mod tests {
     #[test]
     fn extent_round_trips() {
         let extent = Extent {
-            physical: 1234,
-            length: 3,
+            physical: PhysBlock::from_raw(1234),
+            length: RunLength::new(3).unwrap(),
             flags: 0x10,
         };
         assert_eq!(Extent::decode(&extent.encode()).unwrap(), extent);
@@ -402,7 +419,7 @@ mod tests {
 
     #[test]
     fn zero_length_is_corrupt() {
-        let mut bytes = Extent::single(9).encode();
+        let mut bytes = Extent::single(PhysBlock::from_raw(9)).encode();
         bytes[8..16].fill(0);
         assert_eq!(Extent::decode(&bytes), Err(Error::CorruptNode));
     }

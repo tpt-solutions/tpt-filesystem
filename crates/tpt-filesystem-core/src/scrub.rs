@@ -120,10 +120,13 @@ fn scrub_data<D: BlockDevice>(store: &mut BlockStore<D>, root: u64, report: &mut
                 continue;
             }
         };
-        for block in extent.physical..extent.physical.saturating_add(extent.length) {
+        for block in extent.blocks() {
             report.data_blocks += 1;
             if let Err(kind) = store.read_data_block(block) {
-                report.errors.push(ScrubError { block, kind });
+                report.errors.push(ScrubError {
+                    block: block.get(),
+                    kind,
+                });
             }
         }
     }

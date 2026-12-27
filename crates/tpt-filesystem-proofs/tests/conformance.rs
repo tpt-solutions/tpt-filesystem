@@ -3,14 +3,18 @@
 
 use tpt_filesystem_core::allocator::Allocator;
 use tpt_filesystem_core::extent::Extent;
+use tpt_filesystem_core::refined::PhysBlock;
 
 #[test]
 fn zero_length_extents_are_rejected_at_decode() {
-    let mut bytes = Extent::single(40).encode();
+    let mut bytes = Extent::single(PhysBlock::from_raw(40)).encode();
     bytes[8..16].fill(0);
     assert!(Extent::decode(&bytes).is_err());
     assert_eq!(
-        Extent::decode(&Extent::single(40).encode()).unwrap().length,
+        Extent::decode(&Extent::single(PhysBlock::from_raw(40)).encode())
+            .unwrap()
+            .length
+            .get(),
         1
     );
 }

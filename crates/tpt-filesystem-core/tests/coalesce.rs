@@ -6,6 +6,7 @@ use tpt_filesystem_core::block::MemDevice;
 use tpt_filesystem_core::btree::{self, Key};
 use tpt_filesystem_core::inode::{FileType, ROOT_INODE};
 use tpt_filesystem_core::mkfs::{FormatOptions, format};
+use tpt_filesystem_core::refined::FileBlock;
 use tpt_filesystem_core::store::{BlockStore, tree_id};
 use tpt_filesystem_core::volume::Volume;
 
@@ -125,10 +126,11 @@ fn snapshots_and_repair_handle_multi_block_runs() {
     }
 
     // Damage block 3 of the source on the device, then repair it from the snapshot.
-    let physical = tpt_filesystem_core::extent::lookup(&mut store, 1, f, 3)
+    let physical = tpt_filesystem_core::extent::lookup(&mut store, 1, f, FileBlock::new(3))
         .unwrap()
         .unwrap()
-        .physical;
+        .physical
+        .get();
     store.commit().unwrap();
     let mut dev = store.into_device();
     tpt_filesystem_core::block::BlockDevice::write_at(
