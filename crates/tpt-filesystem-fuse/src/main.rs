@@ -126,6 +126,9 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // A read-only mount must not write the image, not even to repair a damaged block on read.
+    vol.set_read_only(options.read_only);
+
     let mut server = Server::new(vol, clock);
     match mount_and_serve(&mut server, Path::new(mountpoint), options) {
         Ok(()) => ExitCode::SUCCESS,
