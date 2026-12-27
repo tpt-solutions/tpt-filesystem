@@ -33,6 +33,7 @@ pub mod mkfs;
 pub mod permissions;
 pub mod quota;
 pub mod refcount;
+pub mod refined;
 pub mod scrub;
 #[cfg(all(feature = "std", feature = "sha256"))]
 pub mod send;

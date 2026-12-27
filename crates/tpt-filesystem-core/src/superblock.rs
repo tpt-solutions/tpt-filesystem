@@ -9,20 +9,16 @@ use crate::block::BlockDevice;
 use crate::checksum::ChecksumAlgorithm;
 use crate::error::{Error, Result};
 use crate::layout::{self as l, FORMAT_VERSION, SUPERBLOCK_MAGIC, SUPERBLOCK_SIZE};
+use crate::refined::BlockSize;
 
 /// Number of redundant superblock copies.
 pub const SUPERBLOCK_COPIES: usize = 2;
 
-const MIN_BLOCK_SIZE: u32 = 512;
-const MAX_BLOCK_SIZE: u32 = 65_536;
-
 /// Checks that `block_size` is a power of two between 512 and 65536 bytes.
 pub fn validate_block_size(block_size: u32) -> Result<()> {
-    if (MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&block_size) && block_size.is_power_of_two() {
-        Ok(())
-    } else {
-        Err(Error::InvalidBlockSize(block_size))
-    }
+    BlockSize::new(block_size)
+        .map(|_| ())
+        .ok_or(Error::InvalidBlockSize(block_size))
 }
 
 /// Decoded superblock fields. Reserved pointer slots are not kept and encode as zero.
