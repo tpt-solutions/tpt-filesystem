@@ -356,6 +356,11 @@ impl<D: BlockDevice> BlockStore<D> {
         self.read_only = read_only;
     }
 
+    /// Whether this store refuses writes (see [`BlockStore::set_read_only`]).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// Checkpoints the state: flushes nodes, writes the superblock, releases the blocks that
     /// the new root no longer reaches, and resets the intent log.
     ///

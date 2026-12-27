@@ -693,16 +693,10 @@ impl<D: BlockDevice> Volume<D> {
     /// needs a writable subvolume.
     pub fn repair_from_snapshots(&mut self) -> Result<RepairReport> {
         let mut report = RepairReport::default();
-        let source = self.subvolume;
-        let snapshots: Vec<u64> = subvolume::list(&mut self.store)?
-            .into_iter()
-            .filter(|s| s.read_only)
-            .map(|s| s.id)
-            .collect();
 
         // Every mapped block, as (inode, logical block, physical block). Collected first, so
         // the repairs below cannot change the list being walked.
-        let tree = self.store.get_tree(tree_id::EXTENT, source)?;
+        let tree = self.store.get_tree(tree_id::EXTENT, self.subvolume)?;
         let mut blocks = Vec::new();
         for (key, value) in btree::range(&mut self.store, &tree, 0, Key::MAX)? {
             let ino = (key >> 64) as u64;
@@ -716,36 +710,49 @@ impl<D: BlockDevice> Volume<D> {
             if self.store.read_data_block(damaged).is_ok() {
                 continue;
             }
-
-            let mut good = None;
-            for &snap in &snapshots {
-                let Some(copy) = extent::lookup(&mut self.store, snap, ino, index)? else {
-                    continue;
-                };
-                if let Ok(bytes) = self.store.read_data_block(copy.physical) {
-                    good = Some(bytes);
-                    break;
-                }
-            }
-
-            match good {
+            match self.snapshot_copy(ino, index)? {
                 Some(bytes) => {
-                    let physical = self.store.alloc_data_block()?;
-                    self.store.write_data_block(physical, &bytes)?;
-                    extent::set(
-                        &mut self.store,
-                        source,
-                        ino,
-                        index,
-                        Extent::single(physical),
-                    )?;
-                    self.store.free_data_block(damaged)?;
+                    self.replace_block(ino, index, damaged, &bytes)?;
                     report.repaired.push((ino, index));
                 }
                 None => report.unrepairable.push((ino, index)),
             }
         }
         Ok(report)
+    }
+
+    /// The contents of file block `index` of `ino` from the first read-only snapshot whose
+    /// copy verifies, or `None` when no snapshot has a good copy.
+    fn snapshot_copy(&mut self, ino: u64, index: u64) -> Result<Option<Vec<u8>>> {
+        let snapshots: Vec<u64> = subvolume::list(&mut self.store)?
+            .into_iter()
+            .filter(|s| s.read_only)
+            .map(|s| s.id)
+            .collect();
+        for snap in snapshots {
+            let Some(copy) = extent::lookup(&mut self.store, snap, ino, index)? else {
+                continue;
+            };
+            if let Ok(bytes) = self.store.read_data_block(copy.physical) {
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Moves file block `index` of `ino` off its damaged physical block `damaged`, onto a new
+    /// block that holds `bytes`. The change is committed with the next sync.
+    fn replace_block(&mut self, ino: u64, index: u64, damaged: u64, bytes: &[u8]) -> Result<()> {
+        let physical = self.store.alloc_data_block()?;
+        self.store.write_data_block(physical, bytes)?;
+        extent::set(
+            &mut self.store,
+            self.subvolume,
+            ino,
+            index,
+            Extent::single(physical),
+        )?;
+        self.store.free_data_block(damaged)
     }
 
     /// Finds the first byte at or after `offset` that is stored data (`lseek` with
@@ -869,6 +876,11 @@ impl<D: BlockDevice> Volume<D> {
     /// Reads up to `len` bytes from file `ino` starting at `offset`.
     ///
     /// Returns fewer bytes at end of file. Holes read as zeros.
+    ///
+    /// A block whose checksum fails is repaired from a read-only snapshot when this subvolume
+    /// is writable and a snapshot holds a verifying copy: the block is rewritten and the read
+    /// returns the good data. Otherwise the read fails with [`Error::ChecksumMismatch`]. The
+    /// repair is committed with the next sync.
     pub fn read(&mut self, ino: u64, offset: u64, len: usize) -> Result<Vec<u8>> {
         let node = self.require_file(ino)?;
         self.check(&node, permissions::READ)?;
@@ -886,7 +898,17 @@ impl<D: BlockDevice> Volume<D> {
             let n = (bs - in_block).min(want - out.len());
             match extent::lookup(&mut self.store, self.subvolume, ino, index)? {
                 Some(current) => {
-                    let block = self.store.read_data_block(current.physical)?;
+                    let block = match self.store.read_data_block(current.physical) {
+                        Ok(block) => block,
+                        Err(Error::ChecksumMismatch) if !self.store.is_read_only() => {
+                            let Some(good) = self.snapshot_copy(ino, index)? else {
+                                return Err(Error::ChecksumMismatch);
+                            };
+                            self.replace_block(ino, index, current.physical, &good)?;
+                            good
+                        }
+                        Err(e) => return Err(e),
+                    };
                     out.extend_from_slice(&block[in_block..in_block + n]);
                 }
                 None => out.resize(out.len() + n, 0),
@@ -1332,6 +1354,13 @@ impl<D: BlockDevice> Volume<D> {
     pub fn sync(&mut self) -> Result<()> {
         self.store.flush_device()?;
         self.store.sync()
+    }
+
+    /// Makes this volume refuse every write with [`Error::ReadOnly`], as a read-only mount
+    /// needs. A read of a damaged block then fails with [`Error::ChecksumMismatch`] and is not
+    /// repaired, so the image is not written.
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.store.set_read_only(read_only);
     }
 
     /// Checkpoints all changes: writes the superblock and resets the intent log.

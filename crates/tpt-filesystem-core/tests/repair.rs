@@ -70,7 +70,7 @@ fn damage(dev: MemDevice, index: u64) -> (MemDevice, u64) {
 fn a_damaged_block_is_rewritten_from_the_snapshot() {
     let (dev, ino) = damage(populated(true), 1);
     let mut vol = Volume::open(dev).unwrap();
-    assert_eq!(vol.read(ino, 0, LEN), Err(Error::ChecksumMismatch));
+    assert_eq!(vol.scrub().errors.len(), 1, "one block is damaged");
 
     let report = vol.repair_from_snapshots().unwrap();
     assert_eq!(report.repaired, [(ino, 1)]);
@@ -81,6 +81,80 @@ fn a_damaged_block_is_rewritten_from_the_snapshot() {
     assert!(
         vol.scrub().is_clean(),
         "nothing is damaged after the repair"
+    );
+}
+
+#[test]
+fn a_read_of_a_damaged_block_repairs_it_from_the_snapshot() {
+    let (dev, ino) = damage(populated(true), 1);
+    let mut vol = Volume::open(dev).unwrap();
+
+    // No explicit repair: the read itself returns the good data and heals the block.
+    assert_eq!(vol.read(ino, 0, LEN).unwrap(), payload());
+    vol.sync().unwrap();
+    assert!(vol.scrub().is_clean(), "the block was rewritten");
+
+    let mut vol = Volume::open(vol.into_device()).unwrap();
+    assert_eq!(
+        vol.read(ino, 0, LEN).unwrap(),
+        payload(),
+        "survives remount"
+    );
+}
+
+#[test]
+fn a_read_on_a_read_only_volume_fails_and_writes_nothing() {
+    let (dev, ino) = damage(populated(true), 1);
+    let mut vol = Volume::open(dev).unwrap();
+    vol.set_read_only(true);
+
+    assert_eq!(vol.read(ino, 0, LEN), Err(Error::ChecksumMismatch));
+    vol.sync().unwrap();
+
+    let mut vol = Volume::open(vol.into_device()).unwrap();
+    assert_eq!(vol.scrub().errors.len(), 1, "the image was not repaired");
+}
+
+#[test]
+fn a_read_of_a_damaged_block_without_a_good_copy_still_fails() {
+    let (dev, ino) = damage(populated(false), 1);
+    let mut vol = Volume::open(dev).unwrap();
+    assert_eq!(vol.read(ino, 0, LEN), Err(Error::ChecksumMismatch));
+    assert_eq!(vol.scrub().errors.len(), 1, "the damage is left in place");
+}
+
+#[test]
+fn a_read_of_a_read_only_snapshot_does_not_repair() {
+    let dev = populated(true);
+    let mut vol = Volume::open(dev).unwrap();
+    let ino = vol.lookup(ROOT_INODE, "f").unwrap().unwrap().inode;
+    let snapshot = vol
+        .subvolumes()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.read_only)
+        .expect("a snapshot exists")
+        .id;
+
+    // Damage the snapshot's copy of block 1. The live copy stays intact.
+    let mut store = BlockStore::open(vol.into_device()).unwrap();
+    let copy = extent::lookup(&mut store, snapshot, ino, 1)
+        .unwrap()
+        .expect("the snapshot maps the block")
+        .physical;
+    let mut dev = store.into_device();
+    let mut byte = [0u8; 1];
+    dev.read_at(copy * BLOCK + 5, &mut byte).unwrap();
+    byte[0] ^= 0x01;
+    dev.write_at(copy * BLOCK + 5, &byte).unwrap();
+
+    // The read-only view has no good copy to use and may not write, so the read fails.
+    let mut view = Volume::open_subvolume(dev, snapshot).unwrap();
+    assert_eq!(view.read(ino, 0, LEN), Err(Error::ChecksumMismatch));
+    assert_eq!(
+        view.scrub().errors.len(),
+        1,
+        "the snapshot's damage is still there"
     );
 }
 
